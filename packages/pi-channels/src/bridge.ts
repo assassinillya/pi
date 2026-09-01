@@ -28,6 +28,7 @@ type SessionState = {
 
 const DEFAULTS: Required<BridgeConfig> = {
   enabled: false,
+  extensionPaths: [],
   timeoutMs: 300_000,
   maxQueuePerSender: 5,
   maxConcurrent: 2,

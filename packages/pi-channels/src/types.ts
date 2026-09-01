@@ -126,6 +126,7 @@ export type WebhookAdapterConfig = AdapterConfig & {
 
 export type BridgeConfig = {
   enabled?: boolean;
+  extensionPaths?: string[];
   timeoutMs?: number;
   maxQueuePerSender?: number;
   maxConcurrent?: number;
