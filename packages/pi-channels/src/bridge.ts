@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getPackageDir } from '@earendil-works/pi-coding-agent';
+import { resolveBridgeExtensionPaths } from './bridge-extension-paths.js';
 import type { ChannelRegistry } from './registry.js';
 import type { BridgeConfig, IncomingAttachment, IncomingMessage } from './types.js';
 
@@ -212,6 +213,25 @@ export class ChatBridge {
     const queued = session.queue.shift();
     if (!queued) return;
 
+    let extensionPaths: string[];
+    try {
+      extensionPaths = resolveBridgeExtensionPaths(this.config.extensionPaths);
+    } catch (error) {
+      try {
+        await this.registry.send({
+          adapter: queued.message.adapter,
+          recipient: queued.message.sender,
+          text: `Error: bridge extension configuration is invalid: ${error instanceof Error ? error.message : String(error)}`,
+          ...(queued.message.metadata ? { metadata: queued.message.metadata } : {}),
+        });
+      } finally {
+        await cleanupBridgeAttachments(queued.message.attachments);
+      }
+      if (session.queue.length > 0) void this.processNext(senderKey);
+      this.drainWaiting();
+      return;
+    }
+
     session.processing = true;
     this.activeCount++;
     const ac = new AbortController();
@@ -235,6 +255,7 @@ export class ChatBridge {
         model: bridgeModel,
         provider: bridgeProvider,
         piBin: this.config.piBin,
+        extensionPaths,
         signal: ac.signal,
         env: this.config.env,
       });
@@ -462,6 +483,7 @@ function runPrompt(options: {
   model: string | null;
   provider: string | null;
   piBin: string;
+  extensionPaths?: string[];
   env?: Record<string, string>;
   signal?: AbortSignal;
 }): Promise<BridgeRunResult> {
@@ -471,6 +493,9 @@ function runPrompt(options: {
       args.push('--session', options.sessionFile);
     } else {
       args.push('--no-session');
+    }
+    for (const extensionPath of options.extensionPaths ?? []) {
+      args.push('-e', extensionPath);
     }
     const model = options.model ?? resolveDefaultBridgeModel();
     const provider = options.provider ?? resolveDefaultBridgeProvider(model);

@@ -123,6 +123,98 @@ describe('ChatBridge', () => {
     });
   });
 
+  it('passes configured extensions before the provider extension in stable order', async () => {
+    vi.stubEnv('ANTHROPIC_BASE_URL', 'https://credits.amaster.ai');
+    vi.stubEnv('ANTHROPIC_API_KEY', 'test-key');
+    vi.stubEnv('ANTHROPIC_MODEL', 'kimi-k2.5');
+    const directory = mkdtempSync(join(tmpdir(), 'pi-channels-bridge-extensions-'));
+    temporaryDirectories.add(directory);
+    const workflowExtension = join(directory, 'workflow-extension.js');
+    const auditExtension = join(directory, 'audit-extension.js');
+    writeFileSync(workflowExtension, 'export default () => {}\n');
+    writeFileSync(auditExtension, 'export default () => {}\n');
+    mockSpawn.mockReturnValue(createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge(
+      { enabled: true, extensionPaths: [workflowExtension, auditExtension] },
+      '/workspace',
+      registry as never,
+    );
+    bridge.start();
+
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: 'ping' });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+
+    expect(mockSpawn.mock.calls[0]?.[1]).toEqual([
+      trustedCli,
+      '-p',
+      '--offline',
+      '--no-extensions',
+      '--session',
+      expect.stringMatching(/^\/workspace\/\.pi\/channel-sessions\/feishu-[0-9a-f]{24}\.jsonl$/),
+      '-e',
+      realpathSync.native(workflowExtension),
+      '-e',
+      realpathSync.native(auditExtension),
+      '-e',
+      expect.stringContaining('bridge-provider.js'),
+      '--provider',
+      'anthropic-compatible',
+      '--model',
+      'kimi-k2.5',
+      '来自即时通讯的用户消息：\nping',
+    ]);
+  });
+
+  it('fails closed before spawn when bridge extension configuration is invalid', async () => {
+    mockSpawn.mockReturnValue(createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge(
+      { enabled: true, extensionPaths: ['./relative-extension.js'] },
+      '/workspace',
+      registry as never,
+    );
+    bridge.start();
+
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: 'ping' });
+
+    await vi.waitFor(() =>
+      expect(registry.send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          text: expect.stringContaining('bridge extension configuration'),
+        }),
+      ),
+    );
+    expect(mockSpawn).not.toHaveBeenCalled();
+  });
+
+  it('keeps extension-like message text inside the single prompt argument', async () => {
+    mockSpawn.mockReturnValue(createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge({ enabled: true }, '/workspace', registry as never);
+    bridge.start();
+
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_chat',
+      text: '-e /tmp/untrusted-extension.js',
+    });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+
+    const args = mockSpawn.mock.calls[0]?.[1] as string[];
+    expect(args.filter((arg) => arg === '-e')).toHaveLength(0);
+    expect(args.at(-1)).toBe('来自即时通讯的用户消息：\n-e /tmp/untrusted-extension.js');
+  });
+
   it('passes image attachments to the Pi CLI as @file arguments', async () => {
     mockSpawn.mockReturnValue(createChild('pong'));
     const registry = {

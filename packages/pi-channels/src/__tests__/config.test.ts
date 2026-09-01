@@ -39,7 +39,10 @@ describe('loadChannelConfig', () => {
           routes: {
             ops: { adapter: 'feishu', recipient: 'oc_test' },
           },
-          bridge: { enabled: true },
+          bridge: {
+            enabled: true,
+            extensionPaths: ['/opt/pi/extensions/workflow.js'],
+          },
         },
       }),
     );
@@ -49,6 +52,7 @@ describe('loadChannelConfig', () => {
     expect(Object.keys(config.adapters ?? {})).toEqual(['feishu']);
     expect(config.routes?.ops).toEqual({ adapter: 'feishu', recipient: 'oc_test' });
     expect(config.bridge?.enabled).toBe(true);
+    expect(config.bridge?.extensionPaths).toEqual(['/opt/pi/extensions/workflow.js']);
   });
 
   test('loads settings from PI_AGENT_HOME', () => {
