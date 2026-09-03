@@ -96,6 +96,32 @@ describe('Feishu adapter', () => {
     });
   });
 
+  test('strips markdown syntax from outgoing text messages', async () => {
+    const adapter = createFeishuAdapter({
+      type: 'feishu',
+      appId: 'cli_xxx',
+      appSecret: 'secret',
+      eventMode: 'off',
+    });
+
+    await adapter.send?.({
+      adapter: 'feishu',
+      recipient: 'oc_chat',
+      text: '## 提案已生成\n**确认后写入：**\n- 活动：GBA Conference\n详见[在线表格](https://my.feishu.cn/sheets/abc123)',
+    });
+
+    expect(mockCreateMessage).toHaveBeenCalledWith({
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: 'oc_chat',
+        msg_type: 'text',
+        content: JSON.stringify({
+          text: '提案已生成\n确认后写入：\n活动：GBA Conference\n详见在线表格：https://my.feishu.cn/sheets/abc123',
+        }),
+      },
+    });
+  });
+
   test('uses explicit receive id prefix when provided', async () => {
     const adapter = createFeishuAdapter({
       type: 'feishu',

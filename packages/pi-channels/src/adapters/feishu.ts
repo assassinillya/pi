@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as lark from '@larksuiteoapi/node-sdk';
+import removeMarkdown from 'remove-markdown';
 import type {
   AdapterConfig,
   ChannelAdapter,
@@ -100,6 +101,16 @@ function requireString(value: unknown, name: string): string {
 
 function optionalNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
+}
+
+// Feishu text messages render literally, so model markdown must never reach the wire.
+function stripMarkdownSyntax(text: string): string {
+  try {
+    const stripped = removeMarkdown(text, { separateLinksAndTexts: '：' });
+    return stripped.trim() !== '' ? stripped : text;
+  } catch {
+    return text;
+  }
 }
 
 function parseTextContent(content: string): ParsedTextContent {
@@ -452,7 +463,8 @@ export function createFeishuAdapter(
 
   async function sendText(message: ChannelMessage): Promise<void> {
     if (!message.text) throw new Error('Feishu adapter requires text');
-    const text = message.source ? `[${message.source}]\n${message.text}` : message.text;
+    const plainText = stripMarkdownSyntax(message.text);
+    const text = message.source ? `[${message.source}]\n${plainText}` : plainText;
 
     const replyToMessageId =
       typeof message.metadata?.messageId === 'string'
