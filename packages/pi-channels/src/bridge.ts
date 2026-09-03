@@ -1,9 +1,27 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { copyFile, mkdir, rm } from 'node:fs/promises';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { copyFile, mkdir, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  basename,
+  delimiter,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveConfigDir } from '@amaster.ai/pi-shared/settings';
 import {
@@ -60,6 +78,7 @@ export class ChatBridge {
   private activeCount = 0;
   private sessions = new Map<string, SessionState>();
   private resets = new Map<string, Promise<void>>();
+  private channelSessionGenerations = new Map<string, number>();
 
   constructor(config: BridgeConfig | undefined, cwd: string, registry: ChannelRegistry) {
     this.config = { ...DEFAULTS, ...(config ?? {}) };
@@ -222,9 +241,9 @@ export class ChatBridge {
 
   /**
    * Reset one channel conversation. Aborting is asynchronous, and Pi rewrites
-   * the whole session file when it saves, so the file is only unlinked after
+   * the whole session file when it saves, so the next generation is only touched after
    * the in-flight child has exited — otherwise that child can recreate the
-   * history `/new` is meant to clear.
+   * old generation while the new one is created.
    */
   private async resetSession(message: IncomingMessage): Promise<string> {
     const senderKey = channelSessionKey(message);
@@ -232,6 +251,10 @@ export class ChatBridge {
     const previous = this.resets.get(senderKey);
     const dropped = session?.queue.length ?? 0;
     session?.abortController?.abort();
+    // Rotate before the abort settles: any run spawned from here on uses the
+    // new generation, while the aborted child may still finish writing the old
+    // one. The old file stays on disk and is never resumed.
+    const nextSessionFile = this.rotateChannelSession(message);
     const reset = (async () => {
       await previous?.catch(() => undefined);
       if (session) {
@@ -241,9 +264,7 @@ export class ChatBridge {
         session.queue.length = 0;
         await session.runDone;
       }
-      const sessionId = channelSessionId(message);
-      if (!sessionId) return;
-      await rm(channelSessionFilePath(this.cwd, message, sessionId), { force: true });
+      if (nextSessionFile) await touchSessionFile(nextSessionFile);
     })();
     this.resets.set(senderKey, reset);
     this.sessions.delete(senderKey);
@@ -256,6 +277,42 @@ export class ChatBridge {
       if (this.resets.get(senderKey) === reset) this.resets.delete(senderKey);
     }
     return dropped > 0 ? `Session reset. Dropped ${dropped} queued message(s).` : 'Session reset.';
+  }
+
+  /**
+   * Per-chat session files rotate on `/new`: `<adapter>-<fingerprint>.jsonl` is
+   * generation 0 and `<adapter>-<fingerprint>.<N>.jsonl` the later ones. The
+   * highest generation on disk is the live one, so a rotation survives a bridge
+   * restart, and the old history stays readable.
+   */
+  private rotateChannelSession(message: IncomingMessage): string | undefined {
+    const sessionId = channelSessionId(message);
+    if (!sessionId) return undefined;
+    // No session storage yet means no history to clear.
+    const sessionDir = join(this.cwd, '.pi', 'channel-sessions');
+    if (!existsSync(sessionDir)) return undefined;
+    const fileKey = `${message.adapter}:${sessionId}`;
+    const fingerprint = channelSessionFingerprint(message.adapter, sessionId);
+    const generation =
+      this.channelSessionGenerations.get(fileKey) ??
+      discoverChannelSessionGeneration(sessionDir, message.adapter, fingerprint);
+    this.channelSessionGenerations.set(fileKey, generation + 1);
+    return generationSessionFile(this.cwd, message.adapter, fingerprint, generation + 1);
+  }
+
+  private channelSessionFilePath(message: IncomingMessage, sessionId: string): string {
+    const fileKey = `${message.adapter}:${sessionId}`;
+    const fingerprint = channelSessionFingerprint(message.adapter, sessionId);
+    let generation = this.channelSessionGenerations.get(fileKey);
+    if (generation === undefined) {
+      generation = discoverChannelSessionGeneration(
+        channelSessionDir(this.cwd),
+        message.adapter,
+        fingerprint,
+      );
+      this.channelSessionGenerations.set(fileKey, generation);
+    }
+    return generationSessionFile(this.cwd, message.adapter, fingerprint, generation);
   }
 
   private async processNext(senderKey: string): Promise<void> {
@@ -292,7 +349,7 @@ export class ChatBridge {
         prompt: queued.message.text,
         ...(promptAttachments ? { attachments: promptAttachments } : {}),
         ...(sessionId
-          ? { sessionFile: channelPromptSessionFile(this.cwd, queued.message, sessionId) }
+          ? { sessionFile: this.channelSessionFilePath(queued.message, sessionId) }
           : {}),
         timeoutMs: this.config.timeoutMs,
         model: bridgeModel,
@@ -643,23 +700,57 @@ function runPrompt(options: {
   });
 }
 
-function channelPromptSessionFile(
-  cwd: string,
-  message: IncomingMessage,
-  sessionId: string,
-): string {
-  const sessionFile = channelSessionFilePath(cwd, message, sessionId);
-  if (existsSync(cwd)) mkdirSync(dirname(sessionFile), { recursive: true });
-  return sessionFile;
+function channelSessionDir(cwd: string): string {
+  const sessionDir = join(cwd, '.pi', 'channel-sessions');
+  if (existsSync(cwd)) mkdirSync(sessionDir, { recursive: true });
+  return sessionDir;
 }
 
-/** Deterministic per-conversation session path; `/new` deletes exactly this file. */
-function channelSessionFilePath(cwd: string, message: IncomingMessage, sessionId: string): string {
-  const fingerprint = createHash('sha256')
-    .update(`${message.adapter}:${sessionId}`)
-    .digest('hex')
-    .slice(0, 24);
-  return join(cwd, '.pi', 'channel-sessions', `${message.adapter}-${fingerprint}.jsonl`);
+function channelSessionFingerprint(adapter: string, sessionId: string): string {
+  return createHash('sha256').update(`${adapter}:${sessionId}`).digest('hex').slice(0, 24);
+}
+
+function generationSessionFile(
+  cwd: string,
+  adapter: string,
+  fingerprint: string,
+  generation: number,
+): string {
+  const name =
+    generation === 0
+      ? `${adapter}-${fingerprint}.jsonl`
+      : `${adapter}-${fingerprint}.${generation}.jsonl`;
+  return join(cwd, '.pi', 'channel-sessions', name);
+}
+
+/** Touch the new generation so a bridge restart cannot fall back to the old context. */
+async function touchSessionFile(path: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const handle = await open(path, 'a');
+  await handle.close();
+}
+
+// The active generation is the highest numbered `<adapter>-<fingerprint>.<N>.jsonl`
+// file; the un-suffixed file is generation 0.
+function discoverChannelSessionGeneration(
+  sessionDir: string,
+  adapter: string,
+  fingerprint: string,
+): number {
+  let entries: string[];
+  try {
+    entries = readdirSync(sessionDir);
+  } catch {
+    return 0;
+  }
+  const prefix = `${adapter}-${fingerprint}.`;
+  let generation = 0;
+  for (const entry of entries) {
+    if (!entry.startsWith(prefix) || !entry.endsWith('.jsonl')) continue;
+    const suffix = entry.slice(prefix.length, entry.length - '.jsonl'.length);
+    if (/^\d+$/.test(suffix)) generation = Math.max(generation, Number(suffix));
+  }
+  return generation;
 }
 
 function formatBridgeErrorReply(error: string | undefined): string {

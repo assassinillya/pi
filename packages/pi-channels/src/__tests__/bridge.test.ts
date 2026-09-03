@@ -15,7 +15,9 @@ import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest';
 
 const mockSpawn = vi.fn();
 const mockRm = vi.fn<typeof remove>();
-const { rm: remove } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+const mockOpen = vi.fn<typeof openFile>();
+const { rm: remove, open: openFile } =
+  await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
 const trustedRuntime = realpathSync.native(process.execPath);
 const trustedCli = realpathSync.native(join(getPackageDir(), 'dist', 'cli.js'));
 const piExecutableName = process.platform === 'win32' ? 'pi.exe' : 'pi';
@@ -28,9 +30,16 @@ vi.mock('node:child_process', () => ({
 vi.mock('node:fs/promises', async (importOriginal) => ({
   ...(await importOriginal<typeof import('node:fs/promises')>()),
   rm: (...args: Parameters<typeof remove>) => mockRm(...args),
+  open: (...args: Parameters<typeof openFile>) => mockOpen(...args),
 }));
 
 const { ChatBridge, resolvePiCommand } = await import('../bridge.js');
+
+/** The file `/new` rotates a chat to: `<name>.jsonl` → `<name>.1.jsonl`, `<name>.N.jsonl` → `<name>.N+1.jsonl`. */
+function nextGeneration(sessionFile: string): string {
+  const match = /^(.*?)(?:\.(\d+))?\.jsonl$/.exec(sessionFile)!;
+  return `${match[1]}.${Number(match[2] ?? 0) + 1}.jsonl`;
+}
 
 function createChild(stdoutText: string, exitCode = 0) {
   const child = new EventEmitter() as EventEmitter & {
@@ -102,6 +111,7 @@ describe('ChatBridge', () => {
   beforeEach(() => {
     mockSpawn.mockReset();
     mockRm.mockReset().mockImplementation(remove);
+    mockOpen.mockReset().mockImplementation(openFile);
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     for (const key of [
@@ -873,7 +883,7 @@ describe('ChatBridge', () => {
     expect(registry.send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Session reset.' }));
   });
 
-  it('deletes the persisted session file when /new resets a session', async () => {
+  it('rotates to a new session file and keeps the old history when /new resets a session', async () => {
     const cwd = createTemporaryDirectory('pi-channels-bridge-reset-');
     mockSpawn.mockReturnValue(createChild('pong'));
     const registry = {
@@ -894,11 +904,16 @@ describe('ChatBridge', () => {
 
     await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
 
-    expect(existsSync(sessionFile)).toBe(false);
+    expect(existsSync(sessionFile)).toBe(true);
+    expect(existsSync(nextGeneration(sessionFile))).toBe(true);
     expect(registry.send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Session reset.' }));
+
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: 'ping again' });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+    expect(sessionFileArg(mockSpawn.mock.calls[1])).toBe(nextGeneration(sessionFile));
   });
 
-  it('waits for the aborted child to exit before deleting the session file', async () => {
+  it('waits for the aborted child to exit before creating the next session file', async () => {
     const cwd = createTemporaryDirectory('pi-channels-bridge-reset-race-');
     const pendingChild = createPendingChild();
     mockSpawn.mockReturnValue(pendingChild);
@@ -917,11 +932,12 @@ describe('ChatBridge', () => {
     const reset = bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
 
     expect(pendingChild.kill).toHaveBeenCalledTimes(1);
-    expect(existsSync(sessionFile)).toBe(true);
+    expect(existsSync(nextGeneration(sessionFile))).toBe(false);
 
     await reset;
 
-    expect(existsSync(sessionFile)).toBe(false);
+    expect(existsSync(sessionFile)).toBe(true);
+    expect(existsSync(nextGeneration(sessionFile))).toBe(true);
   });
 
   it('drops queued messages and cleans their attachments when /new resets a session', async () => {
@@ -973,8 +989,8 @@ describe('ChatBridge', () => {
 
     await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_one', text: '/new' });
 
-    expect(existsSync(firstFile)).toBe(false);
-    expect(existsSync(secondFile)).toBe(true);
+    expect(existsSync(nextGeneration(firstFile))).toBe(true);
+    expect(existsSync(nextGeneration(secondFile))).toBe(false);
   });
 
   it('resets running and queued Feishu threads that share the chat session file', async () => {
@@ -1006,7 +1022,7 @@ describe('ChatBridge', () => {
     await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
 
     expect(child.kill).toHaveBeenCalledTimes(1);
-    expect(existsSync(sessionFile)).toBe(false);
+    expect(existsSync(nextGeneration(sessionFile))).toBe(true);
     expect(existsSync(directory)).toBe(false);
     expect(mockSpawn).toHaveBeenCalledTimes(1);
     expect(registry.send).toHaveBeenCalledWith(
@@ -1027,6 +1043,7 @@ describe('ChatBridge', () => {
       registry as never,
     );
     bridge.start();
+    mkdirSync(join(cwd, '.pi', 'channel-sessions'), { recursive: true });
     const msg = { adapter: 'feishu', sender: 'oc_chat', text: '/new' };
     let finishFirstDeletion = () => {};
     const firstDeletion = new Promise<void>((resolve) => {
@@ -1036,23 +1053,23 @@ describe('ChatBridge', () => {
     const deletion = new Promise<void>((resolve) => {
       finishDeletion = resolve;
     });
-    mockRm
+    mockOpen
       .mockImplementationOnce(async (...args) => {
         await firstDeletion;
-        await remove(...args);
+        return openFile(...args);
       })
       .mockImplementationOnce(async (...args) => {
         await deletion;
-        await remove(...args);
+        return openFile(...args);
       });
     const first = bridge.handleMessage(msg);
-    await vi.waitFor(() => expect(mockRm).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(mockOpen).toHaveBeenCalledTimes(1));
     await bridge.handleMessage({ ...msg, text: 'discarded by the second reset' });
     const second = bridge.handleMessage(msg);
     await bridge.handleMessage({ ...msg, text: 'new conversation' });
     finishFirstDeletion();
     await first;
-    await vi.waitFor(() => expect(mockRm).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(mockOpen).toHaveBeenCalledTimes(2));
 
     await bridge.handleMessage({ ...msg, text: 'follow-up' });
     try {
@@ -1075,7 +1092,8 @@ describe('ChatBridge', () => {
       send: vi.fn(() => Promise.resolve({ ok: true })),
     };
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockRm.mockRejectedValueOnce(
+    mkdirSync(join(cwd, '.pi', 'channel-sessions'), { recursive: true });
+    mockOpen.mockRejectedValueOnce(
       Object.assign(new Error(`EACCES: permission denied, unlink '${cwd}/private-session.jsonl'`), {
         code: 'EACCES',
       }),
@@ -1091,6 +1109,35 @@ describe('ChatBridge', () => {
       expect(log).toHaveBeenCalledWith('[pi-channels] failed to reset channel session');
     } finally {
       log.mockRestore();
+    }
+  });
+
+  test('/new rotation survives a bridge restart', async () => {
+    const cwd = join(tmpdir(), `pi-channels-bridge-new-restart-${process.pid}`);
+    rmSync(cwd, { recursive: true, force: true });
+    mkdirSync(cwd, { recursive: true });
+    try {
+      mockSpawn.mockReturnValue(createChild('pong'));
+      const registry = {
+        getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+        send: vi.fn(() => Promise.resolve({ ok: true })),
+      };
+      const first = new ChatBridge({ enabled: true }, cwd, registry as never);
+      first.start();
+      await first.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '旧上下文' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      await first.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
+
+      const second = new ChatBridge({ enabled: true }, cwd, registry as never);
+      second.start();
+      await second.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '新会话' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+      expect(sessionFileArg(mockSpawn.mock.calls[1])).toMatch(
+        /[\\/]feishu-[0-9a-f]{24}\.1\.jsonl$/,
+      );
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 });

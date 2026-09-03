@@ -229,3 +229,13 @@ cid_xxx
 /channel bridge off
 /channel bridge status
 ```
+
+When the bridge is enabled, chat-side slash commands are answered by the bridge itself and never reach pi:
+
+```text
+/status  bridge queue status
+/abort   abort the currently running prompt
+/new     start a fresh pi session; prior chat context is rotated away and never read again
+```
+
+`/new` rotates the per-chat session file the same way pi's own `/new` starts a new session file: the previous file stays on disk as an archive, and subsequent prompts run against a new generation that starts without any prior context.
