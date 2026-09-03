@@ -713,4 +713,145 @@ describe('ChatBridge', () => {
       text: expect.stringContaining('Channel bridge status'),
     });
   });
+
+  test('/new rotates the channel session file so later messages cannot read prior context', async () => {
+    const cwd = join(tmpdir(), `pi-channels-bridge-new-${process.pid}`);
+    rmSync(cwd, { recursive: true, force: true });
+    mkdirSync(cwd, { recursive: true });
+    try {
+      mockSpawn.mockReturnValue(createChild('pong'));
+      const registry = {
+        getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+        send: vi.fn(() => Promise.resolve({ ok: true })),
+      };
+      const bridge = new ChatBridge({ enabled: true }, cwd, registry as never);
+      bridge.start();
+
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '第一句' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(registry.send).toHaveBeenCalledWith(
+        expect.objectContaining({ text: expect.stringContaining('Session reset') }),
+      );
+
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '第二句' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+      const firstSessionFile = sessionFileArg(mockSpawn.mock.calls[0]);
+      const secondSessionFile = sessionFileArg(mockSpawn.mock.calls[1]);
+      expect(firstSessionFile).toMatch(/[\\/]feishu-[0-9a-f]{24}\.jsonl$/);
+      expect(secondSessionFile).toMatch(/[\\/]feishu-[0-9a-f]{24}\.1\.jsonl$/);
+      expect(secondSessionFile).not.toBe(firstSessionFile);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('/new rotation survives a bridge restart', async () => {
+    const cwd = join(tmpdir(), `pi-channels-bridge-new-restart-${process.pid}`);
+    rmSync(cwd, { recursive: true, force: true });
+    mkdirSync(cwd, { recursive: true });
+    try {
+      mockSpawn.mockReturnValue(createChild('pong'));
+      const registry = {
+        getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+        send: vi.fn(() => Promise.resolve({ ok: true })),
+      };
+      const first = new ChatBridge({ enabled: true }, cwd, registry as never);
+      first.start();
+      await first.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '旧上下文' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      await first.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
+
+      const second = new ChatBridge({ enabled: true }, cwd, registry as never);
+      second.start();
+      await second.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '新会话' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+      expect(sessionFileArg(mockSpawn.mock.calls[1])).toMatch(
+        /[\\/]feishu-[0-9a-f]{24}\.1\.jsonl$/,
+      );
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  test('/new aborts the running prompt, drops queued messages, and cleans their attachments', async () => {
+    mockSpawn.mockReturnValue(createPendingChild());
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge({ enabled: true }, '/workspace', registry as never);
+    bridge.start();
+
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '慢问题' });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+    const { directory, path } = createTemporaryImage();
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_chat',
+      text: '排队消息',
+      attachments: [{ type: 'image', path }],
+    });
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
+
+    expect(registry.send).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining('Session reset') }),
+    );
+    await vi.waitFor(() => expect(existsSync(directory)).toBe(false));
+    await vi.waitFor(() =>
+      expect(registry.send).toHaveBeenCalledWith(expect.objectContaining({ text: '(aborted)' })),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    bridge.stop();
+  });
+
+  test('/new from one chat member rotates the shared session file for the whole chat', async () => {
+    const cwd = join(tmpdir(), `pi-channels-bridge-new-threads-${process.pid}`);
+    rmSync(cwd, { recursive: true, force: true });
+    mkdirSync(cwd, { recursive: true });
+    try {
+      mockSpawn.mockReturnValueOnce(createPendingChild()).mockReturnValue(createChild('pong'));
+      const registry = {
+        getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+        send: vi.fn(() => Promise.resolve({ ok: true })),
+      };
+      const bridge = new ChatBridge({ enabled: true, maxConcurrent: 2 }, cwd, registry as never);
+      bridge.start();
+
+      await bridge.handleMessage({
+        adapter: 'feishu',
+        sender: 'oc_chat:thread_1',
+        text: '旧会话问题',
+        metadata: { chatId: 'oc_chat' },
+      });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+
+      await bridge.handleMessage({
+        adapter: 'feishu',
+        sender: 'oc_chat',
+        text: '/new',
+        metadata: { chatId: 'oc_chat' },
+      });
+      await bridge.handleMessage({
+        adapter: 'feishu',
+        sender: 'oc_chat:thread_2',
+        text: '新会话问题',
+        metadata: { chatId: 'oc_chat' },
+      });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+      expect(sessionFileArg(mockSpawn.mock.calls[0])).toMatch(/[\\/]feishu-[0-9a-f]{24}\.jsonl$/);
+      expect(sessionFileArg(mockSpawn.mock.calls[1])).toMatch(
+        /[\\/]feishu-[0-9a-f]{24}\.1\.jsonl$/,
+      );
+      bridge.stop();
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
