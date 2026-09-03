@@ -1,9 +1,9 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { copyFile, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getPackageDir } from '@earendil-works/pi-coding-agent';
 import { resolveBridgeExtensionPaths } from './bridge-extension-paths.js';
@@ -242,12 +242,16 @@ export class ChatBridge {
     const bridgeModel = this.config.model ?? resolveDefaultBridgeModel();
     const bridgeProvider = this.config.provider ?? resolveDefaultBridgeProvider(bridgeModel);
     const sessionId = channelSessionId(queued.message);
+    const promptAttachments = await persistBridgeImageAttachments(
+      this.cwd,
+      queued.message.attachments,
+    );
     let result: BridgeRunResult;
     try {
       result = await runPrompt({
         cwd: this.cwd,
         prompt: queued.message.text,
-        ...(queued.message.attachments ? { attachments: queued.message.attachments } : {}),
+        ...(promptAttachments ? { attachments: promptAttachments } : {}),
         ...(sessionId
           ? { sessionFile: channelPromptSessionFile(this.cwd, queued.message, sessionId) }
           : {}),
@@ -629,6 +633,34 @@ async function cleanupBridgeAttachments(
         rm(dirname(attachment.path), { recursive: true, force: true }).catch(() => undefined),
       ),
   );
+}
+
+async function persistBridgeImageAttachments(
+  cwd: string,
+  attachments: IncomingAttachment[] | undefined,
+): Promise<IncomingAttachment[] | undefined> {
+  if (!attachments?.some((attachment) => attachment.type === 'image')) return attachments;
+  const uploadDir = join(cwd, '.pi', 'uploads');
+  try {
+    await mkdir(uploadDir, { recursive: true });
+    const persisted: IncomingAttachment[] = [];
+    for (const attachment of attachments) {
+      if (attachment.type !== 'image') {
+        persisted.push(attachment);
+        continue;
+      }
+      const extension =
+        extname(attachment.path) ||
+        (attachment.mimeType?.split('/')[1] ? `.${attachment.mimeType.split('/')[1]}` : '.png');
+      const name = `feishu-${Date.now()}-${++idCounter}-${basename(attachment.path) || `image${extension}`}`;
+      const path = join(uploadDir, name);
+      await copyFile(attachment.path, path);
+      persisted.push({ ...attachment, path });
+    }
+    return persisted;
+  } catch {
+    return attachments;
+  }
 }
 
 function resolveDefaultBridgeModel(): string | null {

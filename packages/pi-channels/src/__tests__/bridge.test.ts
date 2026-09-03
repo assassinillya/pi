@@ -25,10 +25,21 @@ function createChild(stdoutText: string, exitCode = 0) {
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.kill = vi.fn();
-  setTimeout(() => {
-    child.stdout.emit('data', Buffer.from(stdoutText));
-    child.emit('close', exitCode);
-  }, 0);
+  // Emit only once the bridge attaches its 'close' listener: scheduling at mock
+  // setup time races with the real-fs awaits the bridge performs before spawn.
+  let scheduled = false;
+  const originalOn = child.on.bind(child);
+  child.on = ((event: string, listener: (...args: unknown[]) => void) => {
+    originalOn(event, listener);
+    if (event === 'close' && !scheduled) {
+      scheduled = true;
+      setTimeout(() => {
+        child.stdout.emit('data', Buffer.from(stdoutText));
+        child.emit('close', exitCode);
+      }, 0);
+    }
+    return child;
+  }) as typeof child.on;
   return child;
 }
 
@@ -231,6 +242,7 @@ describe('ChatBridge', () => {
       attachments: [{ type: 'image', path: '/tmp/feishu-image.png', mimeType: 'image/png' }],
     });
 
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
     expect(mockSpawn).toHaveBeenCalledWith(
       trustedRuntime,
       [
@@ -287,6 +299,7 @@ describe('ChatBridge', () => {
       attachments: [{ type: 'image', path: imagePath, mimeType: 'image/png' }],
     });
 
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
     expect(mockSpawn).toHaveBeenCalledWith(
       trustedRuntime,
       [
