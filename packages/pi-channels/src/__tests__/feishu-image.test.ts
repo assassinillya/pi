@@ -96,6 +96,23 @@ const postNormalizedMessage = {
   createTime: 1,
 };
 
+const mixedPostNormalizedMessage = {
+  messageId: 'om_post_mixed',
+  chatId: 'oc_chat',
+  chatType: 'group',
+  senderId: 'ou_sender',
+  content: '**Post**\n\nhello\n![image](img_v3_ok)\n![image](img_v3_broken)',
+  rawContentType: 'post',
+  resources: [
+    { type: 'image', fileKey: 'img_v3_ok' },
+    { type: 'image', fileKey: 'img_v3_broken' },
+  ],
+  mentions: [],
+  mentionAll: false,
+  mentionedBot: true,
+  createTime: 1,
+};
+
 describe('Feishu adapter', () => {
   beforeEach(() => {
     channelHandlers = new Map();
@@ -180,7 +197,7 @@ describe('Feishu adapter', () => {
     await adapter.stop?.();
   });
 
-  it('keeps post messages as text without downloading embedded images', async () => {
+  it('downloads embedded post images and forwards them together with the text', async () => {
     const onMessage = vi.fn(trackAttachments);
     const adapter = createFeishuAdapter({
       type: 'feishu',
@@ -193,11 +210,71 @@ describe('Feishu adapter', () => {
     await channelHandlers.get('message')?.(postNormalizedMessage);
 
     await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
-    expect(onMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ text: postNormalizedMessage.content }),
-    );
+    const emitted = onMessage.mock.calls[0]?.[0] as {
+      text?: string;
+      attachments?: Array<{ path: string; type: string }>;
+    };
+    expect(emitted.text).toBe(postNormalizedMessage.content);
+    expect(emitted.attachments).toHaveLength(1);
+    expect(emitted.attachments?.[0]).toMatchObject({ type: 'image' });
+    expect(mockMessageResourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_post_ws', file_key: 'img_v3_demo' },
+      params: { type: 'image' },
+    });
+    await adapter.stop?.();
+  });
+
+  it('keeps the post text and reports the loss when one embedded image fails to download', async () => {
+    const onMessage = vi.fn(trackAttachments);
+    const adapter = createFeishuAdapter({
+      type: 'feishu',
+      appId: 'cli_xxx',
+      appSecret: 'secret',
+      eventMode: 'websocket',
+    });
+    mockMessageResourceGet.mockImplementation(({ path }: { path: { file_key: string } }) => {
+      if (path.file_key === 'img_v3_broken') {
+        return Promise.reject(new Error('download failed'));
+      }
+      return Promise.resolve({
+        getReadableStream: () => Readable.from([Buffer.from('fake-png')]),
+        headers: { 'content-type': 'image/png' },
+      });
+    });
+
+    await adapter.start?.(onMessage);
+    await channelHandlers.get('message')?.(mixedPostNormalizedMessage);
+
+    await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
+    const emitted = onMessage.mock.calls[0]?.[0] as {
+      text?: string;
+      attachments?: Array<{ type: string }>;
+    };
+    // The text survives and the failure is reported instead of dropping the message.
+    expect(emitted.text).toContain('hello');
+    expect(emitted.text).toContain('1 张图片下载失败');
+    expect(emitted.attachments).toHaveLength(1);
+    await adapter.stop?.();
+  });
+
+  it('reports the loss to the model when a pure-image message fails to download', async () => {
+    const onMessage = vi.fn(trackAttachments);
+    const adapter = createFeishuAdapter({
+      type: 'feishu',
+      appId: 'cli_xxx',
+      appSecret: 'secret',
+      eventMode: 'websocket',
+    });
+    mockMessageResourceGet.mockRejectedValue(new Error('download failed'));
+
+    await adapter.start?.(onMessage);
+    await channelHandlers.get('message')?.(imageNormalizedMessage);
+
+    await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
+    const emitted = onMessage.mock.calls[0]?.[0] as { text?: string };
+    // No silent drop: the model learns the image was lost so it can ask for a resend.
+    expect(emitted.text).toContain('1 张图片下载失败');
     expect(onMessage.mock.calls[0]?.[0]).not.toHaveProperty('attachments');
-    expect(mockMessageResourceGet).not.toHaveBeenCalled();
     await adapter.stop?.();
   });
 });

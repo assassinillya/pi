@@ -2,7 +2,7 @@ import { createWriteStream } from 'node:fs';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import * as lark from '@larksuiteoapi/node-sdk';
@@ -184,26 +184,25 @@ async function downloadFeishuImage(
   }
 }
 
+// Images are downloaded one by one: a single failed image must never cost the
+// customer the whole message (R4). The caller keeps the text, forwards the
+// images that did download, and reports how many were lost.
 async function downloadFeishuImageResources(
   client: lark.Client,
   messageId: string,
   resources: FeishuImageResource[] | undefined,
-): Promise<IncomingAttachment[]> {
-  if (!resources?.length) return [];
-  const downloaded: IncomingAttachment[] = [];
-  try {
-    for (const resource of resources) {
-      downloaded.push(await downloadFeishuImage(client, messageId, resource.fileKey));
+): Promise<{ attachments: IncomingAttachment[]; failedCount: number }> {
+  if (!resources?.length) return { attachments: [], failedCount: 0 };
+  const attachments: IncomingAttachment[] = [];
+  let failedCount = 0;
+  for (const resource of resources) {
+    try {
+      attachments.push(await downloadFeishuImage(client, messageId, resource.fileKey));
+    } catch {
+      failedCount += 1;
     }
-    return downloaded;
-  } catch (error) {
-    await Promise.all(
-      downloaded.map((attachment) =>
-        rm(dirname(attachment.path), { recursive: true, force: true }).catch(() => undefined),
-      ),
-    );
-    throw error;
   }
+  return { attachments, failedCount };
 }
 
 function normalizeFeishuIncomingText(
@@ -526,38 +525,37 @@ export function createFeishuAdapter(
     ) {
       return;
     }
-    let attachments: IncomingAttachment[];
-    try {
-      attachments = await downloadFeishuImageResources(
-        client,
-        msg.messageId,
-        msg.rawContentType === 'image'
-          ? msg.resources.filter(
-              (resource): resource is FeishuImageResource =>
-                resource.type === 'image' && Boolean(resource.fileKey),
-            )
-          : [],
-      );
-    } catch (error) {
+    // Rich-text (post) messages carry their embedded images in the normalized
+    // resource list; downloading them keeps the customer's "screenshot + one
+    // sentence" habit intact — text and images reach the model together (R4).
+    const imageResources = msg.resources.filter(
+      (resource): resource is FeishuImageResource =>
+        resource.type === 'image' && Boolean(resource.fileKey),
+    );
+    const { attachments, failedCount } = await downloadFeishuImageResources(
+      client,
+      msg.messageId,
+      imageResources,
+    );
+    if (failedCount > 0) {
       context.log?.(
         'feishu-image-download-failed',
-        {
-          messageId: msg.messageId,
-          error: error instanceof Error ? error.message : String(error),
-        },
+        { messageId: msg.messageId, failed: failedCount, total: imageResources.length },
         'WARN',
       );
-      return;
     }
     const text = normalizeFeishuIncomingText(msg.content, msg.mentions, cfg, msg.mentionedBot);
-    if (!text && attachments.length === 0) return;
+    const missingImagesNote =
+      failedCount > 0 ? `\n\n（${failedCount} 张图片下载失败，未随消息送达）` : '';
+    const messageText = text ? `${text}${missingImagesNote}` : missingImagesNote.trim();
+    if (!messageText && attachments.length === 0) return;
     void addAckReaction(msg.messageId);
     const chatName = await resolveChatName(msg.chatId);
 
     void onMessage({
       adapter: 'feishu',
       sender: senderForMessage(msg.chatId, msg.threadId),
-      text,
+      text: messageText,
       ...(attachments.length > 0 ? { attachments } : {}),
       metadata: {
         messageId: msg.messageId,
@@ -612,23 +610,17 @@ export function createFeishuAdapter(
     }
 
     const rawText = imageKey ? `![image](${imageKey})` : parsed.text;
-    let attachments: IncomingAttachment[] = [];
-    if (imageKey) {
-      try {
-        attachments = await downloadFeishuImageResources(client, data.message.message_id, [
-          { type: 'image', fileKey: imageKey },
-        ]);
-      } catch (error) {
-        context.log?.(
-          'feishu-image-download-failed',
-          {
-            messageId: data.message.message_id,
-            error: error instanceof Error ? error.message : String(error),
-          },
-          'WARN',
-        );
-        return;
-      }
+    const { attachments, failedCount } = await downloadFeishuImageResources(
+      client,
+      data.message.message_id,
+      imageKey ? [{ type: 'image', fileKey: imageKey }] : [],
+    );
+    if (failedCount > 0) {
+      context.log?.(
+        'feishu-image-download-failed',
+        { messageId: data.message.message_id, failed: failedCount, total: 1 },
+        'WARN',
+      );
     }
     const text = normalizeFeishuIncomingText(rawText, data.message.mentions, cfg, mentionedBot);
     if (!text && attachments.length === 0) return;
