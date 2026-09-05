@@ -1,5 +1,5 @@
 import { exec } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { LarkConfig } from './config.js';
@@ -68,6 +68,21 @@ export function initLarkCli(config: LarkConfig): Promise<void> {
       mkdirSync(configDir, { mode: 0o700, recursive: true });
     }
 
+    // Reinitializing must not drop users that `lark-cli auth login` recorded for
+    // the same app; every extension start would otherwise log everyone out.
+    let existingUsers: unknown[] = [];
+    try {
+      const existing = JSON.parse(readFileSync(configFile, 'utf8')) as {
+        apps?: Array<{ appId?: string; users?: unknown[] }>;
+      };
+      const app = Array.isArray(existing.apps)
+        ? existing.apps.find((entry) => entry.appId === appId)
+        : undefined;
+      if (app && Array.isArray(app.users)) existingUsers = app.users;
+    } catch {
+      // Missing or malformed config falls through to a fresh users array.
+    }
+
     const configContent = JSON.stringify(
       {
         apps: [
@@ -75,7 +90,7 @@ export function initLarkCli(config: LarkConfig): Promise<void> {
             appId,
             appSecret,
             brand,
-            users: [],
+            users: existingUsers,
           },
         ],
       },
