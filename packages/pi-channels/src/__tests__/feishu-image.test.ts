@@ -12,6 +12,7 @@ const mockChannelConnect = vi.fn();
 const mockChannelDisconnect = vi.fn();
 let channelHandlers = new Map<string, (...args: unknown[]) => unknown>();
 let dispatcherHandlers = new Map<string, (...args: unknown[]) => unknown>();
+let capturedClientOptions: Record<string, unknown> | undefined;
 const temporaryDirectories = new Set<string>();
 
 function trackAttachments(message: unknown): void {
@@ -29,6 +30,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   Domain: { Feishu: 0, Lark: 1 },
   LoggerLevel: { error: 1, warn: 2, info: 3, debug: 4, trace: 5 },
   Client: class MockClient {
+    constructor(options: Record<string, unknown>) {
+      capturedClientOptions = options;
+    }
     im = {
       chat: { get: mockChatGet },
       v1: { messageResource: { get: mockMessageResourceGet } },
@@ -254,6 +258,63 @@ describe('Feishu adapter', () => {
     expect(emitted.text).toContain('hello');
     expect(emitted.text).toContain('1 张图片下载失败');
     expect(emitted.attachments).toHaveLength(1);
+    await adapter.stop?.();
+  });
+
+  it('logs the underlying error and file key when an embedded image fails to download', async () => {
+    const log = vi.fn();
+    const onMessage = vi.fn(trackAttachments);
+    const adapter = createFeishuAdapter(
+      { type: 'feishu', appId: 'cli_xxx', appSecret: 'secret', eventMode: 'websocket' },
+      { log },
+    );
+    mockMessageResourceGet.mockImplementation(({ path }: { path: { file_key: string } }) => {
+      if (path.file_key === 'img_v3_broken') {
+        return Promise.reject(new Error('Feishu API error 1063005: image resource expired'));
+      }
+      return Promise.resolve({
+        getReadableStream: () => Readable.from([Buffer.from('fake-png')]),
+        headers: { 'content-type': 'image/png' },
+      });
+    });
+
+    await adapter.start?.(onMessage);
+    await channelHandlers.get('message')?.(mixedPostNormalizedMessage);
+
+    await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
+    // The swallowed per-file cause is exactly what made the 2026-09-07
+    // download failure undiagnosable; the WARN entry must carry it.
+    const warnCalls = log.mock.calls.filter(([event]) => event === 'feishu-image-download-failed');
+    expect(warnCalls.length).toBeGreaterThan(0);
+    const flattened = JSON.stringify(warnCalls.map(([, data]) => data));
+    expect(flattened).toContain('img_v3_broken');
+    expect(flattened).toContain('image resource expired');
+    await adapter.stop?.();
+  });
+
+  it('serializes SDK logger object arguments readably', async () => {
+    const log = vi.fn();
+    const adapter = createFeishuAdapter(
+      { type: 'feishu', appId: 'cli_xxx', appSecret: 'secret', eventMode: 'websocket' },
+      { log },
+    );
+
+    await adapter.start?.(vi.fn());
+    const logger = capturedClientOptions?.logger as
+      | {
+          error: (...messages: unknown[]) => void;
+        }
+      | undefined;
+    expect(logger).toBeTruthy();
+    logger!.error({ code: 999, msg: 'boom' }, { requestId: 'req-1' });
+
+    const sdkCall = log.mock.calls.find(([event]) => event === 'feishu-sdk');
+    expect(sdkCall).toBeTruthy();
+    const message = String(sdkCall?.[1] && (sdkCall[1] as { message?: unknown }).message);
+    expect(message).not.toContain('[object Object]');
+    expect(message).toContain('999');
+    expect(message).toContain('boom');
+    expect(message).toContain('req-1');
     await adapter.stop?.();
   });
 

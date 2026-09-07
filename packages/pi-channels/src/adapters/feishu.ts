@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { format } from 'node:util';
 import * as lark from '@larksuiteoapi/node-sdk';
 import removeMarkdown from 'remove-markdown';
 import type {
@@ -191,18 +192,27 @@ async function downloadFeishuImageResources(
   client: lark.Client,
   messageId: string,
   resources: FeishuImageResource[] | undefined,
-): Promise<{ attachments: IncomingAttachment[]; failedCount: number }> {
-  if (!resources?.length) return { attachments: [], failedCount: 0 };
+): Promise<{
+  attachments: IncomingAttachment[];
+  failedCount: number;
+  failures: Array<{ fileKey: string; error: string }>;
+}> {
+  if (!resources?.length) return { attachments: [], failedCount: 0, failures: [] };
   const attachments: IncomingAttachment[] = [];
-  let failedCount = 0;
+  const failures: Array<{ fileKey: string; error: string }> = [];
   for (const resource of resources) {
     try {
       attachments.push(await downloadFeishuImage(client, messageId, resource.fileKey));
-    } catch {
-      failedCount += 1;
+    } catch (error) {
+      // The per-file cause must reach the log: swallowing it made the
+      // 2026-09-07 download failure undiagnosable after the fact.
+      failures.push({
+        fileKey: resource.fileKey,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
-  return { attachments, failedCount };
+  return { attachments, failedCount: failures.length, failures };
 }
 
 function normalizeFeishuIncomingText(
@@ -309,7 +319,11 @@ function createSdkLogger(
   log: ((event: string, data?: Record<string, unknown>, level?: string) => void) | undefined,
 ) {
   const emit = (level: string, msg: unknown[]) => {
-    log?.('feishu-sdk', { message: msg.map(String).join(' ') }, level);
+    // The SDK passes structured objects (error payloads with code/msg, request
+    // ids); String() collapsed them to "[object Object]" and destroyed the only
+    // diagnostic of the 2026-09-07 image download failure. Format them the way
+    // console does instead.
+    log?.('feishu-sdk', { message: format(...msg) }, level);
   };
   return {
     error: (...msg: unknown[]) => emit('ERROR', msg),
@@ -532,7 +546,7 @@ export function createFeishuAdapter(
       (resource): resource is FeishuImageResource =>
         resource.type === 'image' && Boolean(resource.fileKey),
     );
-    const { attachments, failedCount } = await downloadFeishuImageResources(
+    const { attachments, failedCount, failures } = await downloadFeishuImageResources(
       client,
       msg.messageId,
       imageResources,
@@ -540,7 +554,7 @@ export function createFeishuAdapter(
     if (failedCount > 0) {
       context.log?.(
         'feishu-image-download-failed',
-        { messageId: msg.messageId, failed: failedCount, total: imageResources.length },
+        { messageId: msg.messageId, failed: failedCount, total: imageResources.length, failures },
         'WARN',
       );
     }
@@ -610,7 +624,7 @@ export function createFeishuAdapter(
     }
 
     const rawText = imageKey ? `![image](${imageKey})` : parsed.text;
-    const { attachments, failedCount } = await downloadFeishuImageResources(
+    const { attachments, failedCount, failures } = await downloadFeishuImageResources(
       client,
       data.message.message_id,
       imageKey ? [{ type: 'image', fileKey: imageKey }] : [],
@@ -618,7 +632,7 @@ export function createFeishuAdapter(
     if (failedCount > 0) {
       context.log?.(
         'feishu-image-download-failed',
-        { messageId: data.message.message_id, failed: failedCount, total: 1 },
+        { messageId: data.message.message_id, failed: failedCount, total: 1, failures },
         'WARN',
       );
     }
