@@ -72,6 +72,10 @@ function mergeChannelConfig(base: ChannelConfig, override: ChannelConfig): Chann
       ...(base.bridge ?? {}),
       ...(override.bridge ?? {}),
     },
+    dailyReview: {
+      ...(base.dailyReview ?? {}),
+      ...(override.dailyReview ?? {}),
+    },
   };
 }
 

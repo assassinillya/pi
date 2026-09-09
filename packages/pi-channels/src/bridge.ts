@@ -38,9 +38,16 @@ type BridgeRunResult = {
   error?: string;
 };
 
+export type BridgeDispatchResult = {
+  ok: boolean;
+  reply: string;
+  error?: string;
+};
+
 type QueuedMessage = {
   id: string;
   message: IncomingMessage;
+  onSettled?: (result: BridgeDispatchResult) => void;
 };
 
 type SessionState = {
@@ -115,14 +122,26 @@ export class ChatBridge {
     };
   }
 
-  async handleMessage(message: IncomingMessage): Promise<void> {
+  async handleMessage(
+    message: IncomingMessage,
+    options: { onSettled?: (result: BridgeDispatchResult) => void } = {},
+  ): Promise<void> {
+    const settle = (result: BridgeDispatchResult) => {
+      try {
+        options.onSettled?.(result);
+      } catch {
+        // A completion callback must never break the dispatch pipeline.
+      }
+    };
     if (!this.running) {
       await cleanupBridgeAttachments(message.attachments);
+      settle({ ok: false, reply: '', error: 'bridge not running' });
       return;
     }
     const text = message.text.trim();
     if (!text && !message.attachments?.some((attachment) => attachment.type === 'image')) {
       await cleanupBridgeAttachments(message.attachments);
+      settle({ ok: false, reply: '', error: 'empty message' });
       return;
     }
 
@@ -136,6 +155,9 @@ export class ChatBridge {
           text: builtInReply,
           ...(message.metadata ? { metadata: message.metadata } : {}),
         });
+        settle({ ok: true, reply: builtInReply });
+      } catch (error) {
+        settle({ ok: false, reply: builtInReply, error: String(error) });
       } finally {
         await cleanupBridgeAttachments(message.attachments);
       }
@@ -151,13 +173,16 @@ export class ChatBridge {
           text: `Queue full (${this.config.maxQueuePerSender} pending). Wait or send /abort.`,
           ...(message.metadata ? { metadata: message.metadata } : {}),
         });
+        settle({ ok: false, reply: '', error: 'queue full' });
+      } catch (error) {
+        settle({ ok: false, reply: '', error: String(error) });
       } finally {
         await cleanupBridgeAttachments(message.attachments);
       }
       return;
     }
 
-    session.queue.push({ id: `msg-${Date.now()}-${++idCounter}`, message });
+    session.queue.push({ id: `msg-${Date.now()}-${++idCounter}`, message, onSettled: settle });
     void persistChannelTurnStarted({
       apiBase: this.config.apiBase,
       enabled: this.config.persistSessions,
@@ -380,12 +405,21 @@ export class ChatBridge {
       model: bridgeModel,
       provider: bridgeProvider,
     });
-    await this.registry.send({
-      adapter: queued.message.adapter,
-      recipient: queued.message.sender,
-      text: reply,
-      ...(queued.message.metadata ? { metadata: queued.message.metadata } : {}),
-    });
+    try {
+      await this.registry.send({
+        adapter: queued.message.adapter,
+        recipient: queued.message.sender,
+        text: reply,
+        ...(queued.message.metadata ? { metadata: queued.message.metadata } : {}),
+      });
+      queued.onSettled?.({ ok: result.ok, reply, ...(result.ok ? {} : { error: result.error }) });
+    } catch (error) {
+      queued.onSettled?.({
+        ok: false,
+        reply,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
 
     session.abortController = undefined;
     session.processing = false;
