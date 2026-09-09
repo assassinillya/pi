@@ -150,9 +150,33 @@ export type ChannelConfig = {
   adapters?: Record<string, AdapterConfig>;
   routes?: Record<string, ChannelRouteConfig>;
   bridge?: BridgeConfig;
+  dailyReview?: DailyReviewConfig;
 };
 
 export type SendResult = {
   ok: boolean;
   error?: string;
+};
+
+/**
+ * R9 daily review push, owned by the channel host: schedule a proactive
+ * "today + tomorrow" summary into a bound chat every day. The content itself
+ * comes from the workflow package's read-only daily-review tool; this config
+ * only owns timing, delivery, and the missed-run policy.
+ */
+export type DailyReviewConfig = {
+  enabled?: boolean;
+  /** Local wall-clock "HH:MM" in `timeZone`. Default "20:30". */
+  time?: string;
+  /** IANA zone for the schedule. Default "Asia/Hong_Kong". */
+  timeZone?: string;
+  /** Adapter name for the proactive push. Default "feishu". */
+  adapter?: string;
+  /**
+   * Push recipient, adapter-specific (Feishu: the chat id, e.g. the p2p chat
+   * with the user). Required when enabled.
+   */
+  recipient?: string;
+  /** Max delivery attempts per day before giving up until tomorrow. Default 3. */
+  maxAttempts?: number;
 };

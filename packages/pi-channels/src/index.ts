@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Type } from 'typebox';
 import { ChatBridge } from './bridge.js';
 import { loadChannelConfig, updateLocalChannelConfig } from './config.js';
+import { DailyReviewScheduler } from './daily-review-scheduler.js';
 import { ChannelRegistry } from './registry.js';
 import type { ChannelAdapter, ChannelConfig, ChannelMessage, IncomingMessage } from './types.js';
 
@@ -57,6 +58,7 @@ function enumSchema(values: string[], description: string): unknown {
 export default function piChannelsExtension(pi: ExtensionAPI): void {
   const registry = new ChannelRegistry();
   let bridge: ChatBridge | null = null;
+  let dailyReviewScheduler: DailyReviewScheduler | null = null;
   let sessionCwd = process.cwd();
   let sessionCtx: ChannelRuntimeContext | null = null;
   let currentCtx: ChannelRuntimeContext | null = null;
@@ -139,9 +141,21 @@ export default function piChannelsExtension(pi: ExtensionAPI): void {
         registry: registry.list(),
       });
       bridge = new ChatBridge(config.bridge, ctx.cwd, registry);
+      dailyReviewScheduler?.stop();
+      dailyReviewScheduler = null;
       if (config.bridge?.enabled) {
         await registry.startListening();
         bridge.start();
+      }
+      if (config.bridge?.enabled && config.dailyReview?.enabled) {
+        const dailyReviewConfig = config.dailyReview;
+        dailyReviewScheduler = new DailyReviewScheduler({
+          config: () => dailyReviewConfig,
+          bridge: () => bridge,
+          cwd: () => sessionCwd,
+          log: (event, data) => log(event, data),
+        });
+        dailyReviewScheduler.start();
       }
 
       const errors = registry.getErrors();
@@ -196,6 +210,8 @@ export default function piChannelsExtension(pi: ExtensionAPI): void {
       ]),
     );
     rejectCaptureWaiters('pi-channels session is shutting down.');
+    dailyReviewScheduler?.stop();
+    dailyReviewScheduler = null;
     bridge?.stop();
     bridge = null;
     await registry.stopAll();
