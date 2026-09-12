@@ -509,7 +509,10 @@ async function persistChannelTurnStarted(input: {
 
 function channelSessionId(message: IncomingMessage): string | undefined {
   const metadata = message.metadata ?? {};
-  if (message.adapter === 'feishu') {
+  const channelType = typeof metadata.channelType === 'string' ? metadata.channelType : undefined;
+  // Type-aware first (several adapters may share the feishu type under
+  // different names), with the adapter-name check kept for compatibility.
+  if (channelType === 'feishu' || message.adapter === 'feishu') {
     return (
       trimToNull(typeof metadata.chatId === 'string' ? metadata.chatId : undefined) ??
       trimToNull(message.sender.split(':')[0]) ??
@@ -529,7 +532,7 @@ function channelSessionTitle(message: IncomingMessage, sessionId: string): strin
           ? metadata.groupName
           : undefined,
     ) ?? sessionId;
-  return `${adapterDisplayName(message.adapter)} / ${name}`;
+  return `${channelDisplayForMessage(message)} / ${name}`;
 }
 
 function channelMessageCreatedAt(message: IncomingMessage): string {
@@ -553,6 +556,31 @@ function adapterDisplayName(adapter: string): string {
   if (adapter === 'feishu') return '飞书';
   if (adapter === 'wecom') return '企微';
   return adapter;
+}
+
+/**
+ * Channel display for a session title, e.g. `飞书` or `飞书·保险` when the
+ * adapter instance carries a label. Branches on the stamped channel TYPE so
+ * coexisting adapters of one type stay distinguishable; unknown or missing
+ * types fall back to the adapter-name mapping.
+ */
+function channelDisplayForMessage(message: {
+  adapter: string;
+  metadata?: Record<string, unknown>;
+}): string {
+  const metadata = message.metadata ?? {};
+  const channelType =
+    typeof metadata.channelType === 'string' && metadata.channelType.trim()
+      ? metadata.channelType.trim()
+      : undefined;
+  const display =
+    channelType === 'feishu' || channelType === 'wecom'
+      ? adapterDisplayName(channelType)
+      : adapterDisplayName(message.adapter);
+  const label = trimToNull(
+    typeof metadata.adapterLabel === 'string' ? metadata.adapterLabel : undefined,
+  );
+  return label ? `${display}·${label}` : display;
 }
 
 function modelPayload(

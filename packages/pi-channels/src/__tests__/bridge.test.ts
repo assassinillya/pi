@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -853,5 +854,149 @@ describe('ChatBridge', () => {
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  test('keeps the same chat id from two feishu adapters in distinct session files', async () => {
+    mockSpawn.mockReturnValue(createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge({ enabled: true }, '/workspace', registry as never);
+    bridge.start();
+
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_shared',
+      text: '第一条',
+    });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+
+    await bridge.handleMessage({
+      adapter: 'feishuInsurance',
+      sender: 'oc_shared',
+      text: '第二条',
+      metadata: { channelType: 'feishu', chatId: 'oc_shared' },
+    });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+    const fingerprint = (key: string) =>
+      createHash('sha256').update(key).digest('hex').slice(0, 24);
+    expect(sessionFileArg(mockSpawn.mock.calls[0])).toBe(
+      `/workspace/.pi/channel-sessions/feishu-${fingerprint('feishu:oc_shared')}.jsonl`,
+    );
+    expect(sessionFileArg(mockSpawn.mock.calls[1])).toBe(
+      `/workspace/.pi/channel-sessions/feishuInsurance-${fingerprint('feishuInsurance:oc_shared')}.jsonl`,
+    );
+  });
+
+  test('takes a labeled second adapter session id from metadata chatId and titles it with the label', async () => {
+    vi.stubEnv('DESKTOP_PORT', '18147');
+    vi.stubEnv('PI_AGENT_WORKSPACE', '/workspace');
+    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => {
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    mockSpawn.mockReturnValue(createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge({ enabled: true }, '/workspace', registry as never);
+    bridge.start();
+
+    await bridge.handleMessage({
+      adapter: 'feishuInsurance',
+      sender: 'oc_legacy:thread_9',
+      text: 'ping',
+      metadata: {
+        channelType: 'feishu',
+        chatId: 'oc_real_chat',
+        chatName: '项目群',
+        adapterLabel: '保险',
+      },
+    });
+
+    await vi.waitFor(() => {
+      const channelCalls = fetchMock.mock.calls.filter(
+        (call) => call[0] === 'http://127.0.0.1:18147/internal/channel-sessions/turn',
+      );
+      expect(channelCalls.length).toBeGreaterThanOrEqual(2);
+    });
+    const channelCalls = fetchMock.mock.calls.filter(
+      (call) => call[0] === 'http://127.0.0.1:18147/internal/channel-sessions/turn',
+    );
+    const started = JSON.parse(
+      String(
+        channelCalls.find((call) => String(call[1]?.body).includes('"phase":"started"'))?.[1]?.body,
+      ),
+    );
+    // The session id comes from metadata.chatId (feishu branch via channelType),
+    // not from the sender prefix, and the title carries the bot label.
+    expect(started).toMatchObject({
+      phase: 'started',
+      sessionId: 'oc_real_chat',
+      conversationId: 'oc_real_chat',
+      title: '飞书·保险 / 项目群',
+      adapter: 'feishuInsurance',
+      recipient: 'oc_real_chat',
+    });
+  });
+
+  test('legacy feishu messages without channelType metadata keep the old session id and title', async () => {
+    vi.stubEnv('DESKTOP_PORT', '18148');
+    vi.stubEnv('PI_AGENT_WORKSPACE', '/workspace');
+    const fetchMock = vi.fn(async (_input: string | URL | Request, _init?: RequestInit) => {
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    mockSpawn.mockReturnValue(createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge({ enabled: true }, '/workspace', registry as never);
+    bridge.start();
+
+    // chatId present: session id falls back through metadata.chatId.
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_chat:thread_1',
+      text: 'ping',
+      metadata: { chatId: 'oc_chat', chatName: '项目群' },
+    });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+
+    // chatId absent: session id falls back to the sender prefix.
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_fallback:thread_2',
+      text: 'ping',
+    });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+
+    const fingerprint = (key: string) =>
+      createHash('sha256').update(key).digest('hex').slice(0, 24);
+    expect(sessionFileArg(mockSpawn.mock.calls[0])).toBe(
+      `/workspace/.pi/channel-sessions/feishu-${fingerprint('feishu:oc_chat')}.jsonl`,
+    );
+    expect(sessionFileArg(mockSpawn.mock.calls[1])).toBe(
+      `/workspace/.pi/channel-sessions/feishu-${fingerprint('feishu:oc_fallback')}.jsonl`,
+    );
+
+    const channelCalls = fetchMock.mock.calls.filter(
+      (call) => call[0] === 'http://127.0.0.1:18148/internal/channel-sessions/turn',
+    );
+    const started = JSON.parse(
+      String(
+        channelCalls.find((call) => String(call[1]?.body).includes('"phase":"started"'))?.[1]?.body,
+      ),
+    );
+    expect(started).toMatchObject({
+      phase: 'started',
+      sessionId: 'oc_chat',
+      title: '飞书 / 项目群',
+      adapter: 'feishu',
+    });
   });
 });

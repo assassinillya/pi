@@ -240,6 +240,57 @@ describe('Feishu adapter', () => {
     });
   });
 
+  test('stamps the configured label into incoming metadata for multi-bot setups', async () => {
+    const labeled = createFeishuAdapter({
+      type: 'feishu',
+      appId: 'cli_xxx',
+      appSecret: 'secret',
+      eventMode: 'websocket',
+      label: '保险',
+    });
+    const unlabeled = createFeishuAdapter({
+      type: 'feishu',
+      appId: 'cli_yyy',
+      appSecret: 'secret',
+      eventMode: 'websocket',
+    });
+    const labeledOnMessage = vi.fn();
+    const unlabeledOnMessage = vi.fn();
+
+    await labeled.start?.(labeledOnMessage);
+    // The shared mock handler map is overwritten by each registration, so
+    // capture each adapter's handler before starting the next one.
+    const labeledHandler = channelHandlers.get('message');
+    await unlabeled.start?.(unlabeledOnMessage);
+    const unlabeledHandler = channelHandlers.get('message');
+
+    const incomingEvent = {
+      messageId: 'om_1',
+      chatId: 'oc_chat',
+      chatType: 'p2p',
+      senderId: 'ou_user',
+      senderName: 'Ada',
+      content: 'ping',
+      rawContentType: 'text',
+      resources: [],
+      mentions: [],
+      mentionAll: false,
+      mentionedBot: true,
+      createTime: 1,
+    };
+    labeledHandler?.(incomingEvent);
+    unlabeledHandler?.(incomingEvent);
+
+    await vi.waitFor(() => expect(labeledOnMessage).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(unlabeledOnMessage).toHaveBeenCalledTimes(1));
+
+    expect(labeledOnMessage.mock.calls[0]?.[0]).toMatchObject({
+      adapter: 'feishu',
+      metadata: expect.objectContaining({ adapterLabel: '保险', chatId: 'oc_chat' }),
+    });
+    expect(unlabeledOnMessage.mock.calls[0]?.[0]?.metadata).not.toHaveProperty('adapterLabel');
+  });
+
   test('supports disabling the websocket acknowledgement reaction', async () => {
     const adapter = createFeishuAdapter({
       type: 'feishu',

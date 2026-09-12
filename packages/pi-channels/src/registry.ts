@@ -34,6 +34,8 @@ const adapterFactories: Record<string, AdapterFactory> = {
 export class ChannelRegistry {
   private adapters = new Map<string, ChannelAdapter>();
   private adapterFingerprints = new Map<string, string>();
+  /** Adapter name -> configured channel type, so several adapters can share one type. */
+  private adapterTypes = new Map<string, string>();
   private routes = new Map<string, ChannelRouteConfig>();
   private credentialedWebhookRecipients = new Map<string, Set<string>>();
   private errors: Array<{ adapter: string; error: string }> = [];
@@ -52,6 +54,7 @@ export class ChannelRegistry {
     await this.stopAll();
     this.adapters.clear();
     this.adapterFingerprints.clear();
+    this.adapterTypes.clear();
     this.routes.clear();
     this.credentialedWebhookRecipients.clear();
     this.errors = [];
@@ -84,6 +87,7 @@ export class ChannelRegistry {
     await previous?.stop?.();
     this.adapters.delete(name);
     this.adapterFingerprints.delete(name);
+    this.adapterTypes.delete(name);
     try {
       const context: AdapterFactoryContext = this.log
         ? {
@@ -95,6 +99,7 @@ export class ChannelRegistry {
       const adapter = await factory(config, context);
       this.adapters.set(name, adapter);
       this.adapterFingerprints.set(name, fingerprint);
+      this.adapterTypes.set(name, config.type);
     } catch (error) {
       this.errors.push({ adapter: name, error: errorMessage(error) });
     }
@@ -116,7 +121,21 @@ export class ChannelRegistry {
       if (!adapter.start || adapter.direction === 'outgoing') continue;
       try {
         await adapter.start((message: IncomingMessage) => {
-          const withAdapter = { ...message, adapter: name };
+          // The adapter self-reports its channel TYPE in message.adapter (e.g.
+          // 'feishu'); the registry name that overrides it below is only the
+          // config key. Preserve the type so downstream logic can branch on it
+          // even when several adapters share one type with different names.
+          const selfReportedType =
+            typeof message.adapter === 'string' && message.adapter.trim()
+              ? message.adapter.trim()
+              : undefined;
+          const withAdapter: IncomingMessage = {
+            ...message,
+            ...(selfReportedType
+              ? { metadata: { ...message.metadata, channelType: selfReportedType } }
+              : {}),
+            adapter: name,
+          };
           try {
             const maybePromise = this.onIncoming(withAdapter);
             if (maybePromise instanceof Promise) {
@@ -146,6 +165,7 @@ export class ChannelRegistry {
     }
     this.adapters.clear();
     this.adapterFingerprints.clear();
+    this.adapterTypes.clear();
   }
 
   register(name: string, adapter: ChannelAdapter): void {
@@ -162,6 +182,7 @@ export class ChannelRegistry {
   unregister(name: string): boolean {
     const adapter = this.adapters.get(name);
     adapter?.stop?.();
+    this.adapterTypes.delete(name);
     return this.adapters.delete(name);
   }
 
