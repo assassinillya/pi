@@ -4,6 +4,19 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import { loadChannelConfig, updateLocalChannelConfig } from '../config.js';
 
+const { fakeHome } = vi.hoisted(() => ({ fakeHome: { current: '' } }));
+
+// loadPiSettings unconditionally reads the REAL ~/.pi/agent/settings.json for
+// its global layer. Stub homedir so tests never depend on this machine's own
+// global settings (which may define pi-channels adapters of their own).
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  return {
+    ...actual,
+    homedir: () => (fakeHome.current ? fakeHome.current : actual.homedir()),
+  };
+});
+
 describe('loadChannelConfig', () => {
   let base: string;
   let originalEnv: NodeJS.ProcessEnv;
@@ -15,11 +28,13 @@ describe('loadChannelConfig', () => {
     );
     originalEnv = { ...process.env };
     process.env.PI_CODING_AGENT_DIR = join(base, 'agent');
+    fakeHome.current = base;
     vi.spyOn(console, 'debug').mockImplementation(() => undefined);
   });
 
   afterEach(() => {
     process.env = originalEnv;
+    fakeHome.current = '';
     vi.restoreAllMocks();
     rmSync(base, { recursive: true, force: true });
   });

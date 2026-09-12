@@ -24,6 +24,12 @@ type SchedulerDeps = {
   bridge: () => ChatBridge | null;
   cwd: () => string;
   log: (event: string, data?: Record<string, unknown>) => void;
+  /**
+   * Registry-backed adapter name -> configured channel type lookup (e.g.
+   * "feishuInsurance" -> "feishu"). Scheduled dispatches bypass the registry's
+   * incoming wrapper, so they use this to stamp metadata.channelType.
+   */
+  lookupAdapterType?: (name: string) => string | undefined;
   /** Test seam: override the clock. */
   now?: () => Date;
 };
@@ -197,6 +203,15 @@ export class DailyReviewScheduler {
     // per-chat while metadata.messageId stays absent (no thread reply).
     const sender = recipient;
     const chatId = sender.includes(':') ? (sender.split(':')[1] ?? sender) : sender;
+    // This dispatch bypasses the registry's incoming wrapper, so it must stamp
+    // metadata.channelType itself from the registry's name -> config.type map.
+    // Without it a renamed feishu adapter (e.g. "feishuInsurance") misses both
+    // the type and the name checks in channelSessionId, and every scheduled
+    // review collapses into one session file keyed by the literal "chat_id"
+    // sender prefix. Names without a matching adapter keep the old unstamped
+    // behavior; the default "feishu" name is unchanged (the stamped type and
+    // the adapter-name branch resolve identically).
+    const channelType = this.deps.lookupAdapterType?.(adapter);
     return new Promise((resolve) => {
       let settled = false;
       const finish = (ok: boolean, error?: string) => {
@@ -213,7 +228,10 @@ export class DailyReviewScheduler {
             // "#daily-review" isolates the scheduled turns into their own
             // channel-session lineage instead of continuing the user's chat
             // context; delivery still goes to the chat via the sender id.
-            metadata: { chatId: `${chatId}#daily-review` },
+            metadata: {
+              chatId: `${chatId}#daily-review`,
+              ...(channelType ? { channelType } : {}),
+            },
           },
           {
             onSettled: (result) =>
