@@ -154,6 +154,7 @@ export default function piChannelsExtension(pi: ExtensionAPI): void {
           bridge: () => bridge,
           cwd: () => sessionCwd,
           log: (event, data) => log(event, data),
+          lookupAdapterType: (name) => registry.getAdapterType(name),
         });
         dailyReviewScheduler.start();
       }

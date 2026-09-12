@@ -178,4 +178,47 @@ describe('DailyReviewScheduler', () => {
     expect(prompt).toContain('timeZone=Asia/Tokyo');
     expect(prompt).toContain('userText 原样');
   });
+
+  it('stamps the configured channel type when dispatching for a renamed adapter', async () => {
+    const cwd = tempCwd();
+    const bridge = fakeBridge([{ ok: true }]);
+    const scheduler = new DailyReviewScheduler({
+      config: () => ({
+        enabled: true,
+        adapter: 'feishuInsurance',
+        recipient: 'chat_id:oc_insurance',
+      }),
+      bridge: () => bridge,
+      cwd: () => cwd,
+      log: () => undefined,
+      now: () => hkt('2026-09-08', '20:31'),
+      lookupAdapterType: (name) => (name === 'feishuInsurance' ? 'feishu' : undefined),
+    });
+
+    await scheduler.tick();
+
+    expect(bridge.dispatched.length).toBe(1);
+    expect(bridge.dispatched[0]?.metadata).toMatchObject({
+      channelType: 'feishu',
+      chatId: 'oc_insurance#daily-review',
+    });
+  });
+
+  it('leaves dispatches unstamped when the adapter name has no configured type', async () => {
+    const cwd = tempCwd();
+    const bridge = fakeBridge([{ ok: true }]);
+    const scheduler = new DailyReviewScheduler({
+      config: () => ({ enabled: true, adapter: 'feishuInsurance', recipient: 'chat_id:oc_test' }),
+      bridge: () => bridge,
+      cwd: () => cwd,
+      log: () => undefined,
+      now: () => hkt('2026-09-08', '20:31'),
+      lookupAdapterType: () => undefined,
+    });
+
+    await scheduler.tick();
+
+    expect(bridge.dispatched.length).toBe(1);
+    expect(bridge.dispatched[0]?.metadata).toEqual({ chatId: 'oc_test#daily-review' });
+  });
 });

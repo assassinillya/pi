@@ -121,19 +121,20 @@ export class ChannelRegistry {
       if (!adapter.start || adapter.direction === 'outgoing') continue;
       try {
         await adapter.start((message: IncomingMessage) => {
-          // The adapter self-reports its channel TYPE in message.adapter (e.g.
-          // 'feishu'); the registry name that overrides it below is only the
-          // config key. Preserve the type so downstream logic can branch on it
-          // even when several adapters share one type with different names.
+          // The registry name that overrides message.adapter below is only the
+          // config key; the channel TYPE stamped here is what downstream logic
+          // branches on when several adapters share one type. config.type is
+          // authoritative (see adapterTypes), the adapter's self-reported
+          // value is only a fallback for adapters registered without config,
+          // and messages with neither stay unstamped.
           const selfReportedType =
             typeof message.adapter === 'string' && message.adapter.trim()
               ? message.adapter.trim()
               : undefined;
+          const channelType = this.adapterTypes.get(name) ?? selfReportedType;
           const withAdapter: IncomingMessage = {
             ...message,
-            ...(selfReportedType
-              ? { metadata: { ...message.metadata, channelType: selfReportedType } }
-              : {}),
+            ...(channelType ? { metadata: { ...message.metadata, channelType } } : {}),
             adapter: name,
           };
           try {
@@ -244,6 +245,11 @@ export class ChannelRegistry {
 
   getAdapter(name: string): ChannelAdapter | undefined {
     return this.adapters.get(name);
+  }
+
+  /** Configured channel type for an adapter name, or undefined when unknown. */
+  getAdapterType(name: string): string | undefined {
+    return this.adapterTypes.get(name);
   }
 
   list(): Array<{

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChannelRegistry } from '../registry.js';
 import type { IncomingMessage } from '../types.js';
 
-const { safeFetchMock, larkClients, larkChannelHandlers } = vi.hoisted(() => ({
+const { safeFetchMock, larkClients, larkChannelHandlers, dingtalkFactoryStub } = vi.hoisted(() => ({
   safeFetchMock: vi.fn(),
   larkClients: [] as Array<{
     appId: string | undefined;
@@ -13,11 +13,23 @@ const { safeFetchMock, larkClients, larkChannelHandlers } = vi.hoisted(() => ({
     request: ReturnType<typeof vi.fn>;
   }>,
   larkChannelHandlers: [] as Array<Map<string, (...args: unknown[]) => unknown>>,
+  // Test seam: lets registry tests load a "dingtalk"-typed adapter that emits
+  // arbitrary self-reported message.adapter values without any real SDK.
+  dingtalkFactoryStub: {
+    current: null as null | {
+      direction: 'incoming';
+      start: (onMessage: (message: IncomingMessage) => void) => Promise<void>;
+    },
+  },
 }));
 
 vi.mock('@amaster.ai/pi-shared', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   safeFetch: safeFetchMock,
+}));
+
+vi.mock('../adapters/dingtalk.js', () => ({
+  createDingTalkAdapter: () => dingtalkFactoryStub.current ?? { direction: 'outgoing' as const },
 }));
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
@@ -361,5 +373,52 @@ describe('ChannelRegistry with two same-type feishu adapters', () => {
       ok: false,
       error: expect.stringContaining('No adapter "feishuInsurance"'),
     });
+  });
+});
+
+describe('ChannelRegistry channelType stamping authority', () => {
+  beforeEach(() => {
+    dingtalkFactoryStub.current = null;
+  });
+
+  function stubDingtalkAdapter(selfReportedAdapter: string) {
+    dingtalkFactoryStub.current = {
+      direction: 'incoming',
+      start: async (onMessage: (message: IncomingMessage) => void) => {
+        onMessage({ adapter: selfReportedAdapter, sender: 'oc_self', text: 'ping' });
+      },
+    };
+  }
+
+  async function loadAndListen(adapterName: string): Promise<IncomingMessage[]> {
+    const registry = new ChannelRegistry();
+    const incoming: IncomingMessage[] = [];
+    registry.setOnIncoming((message) => {
+      incoming.push(message);
+    });
+    await registry.loadAdapter(adapterName, { type: 'dingtalk' }, '/workspace');
+    await registry.startListening(adapterName);
+    return incoming;
+  }
+
+  it('stamps the configured type when the adapter self-reports a different type', async () => {
+    // The fake factory self-reports "feishu" for a config.type "dingtalk"
+    // adapter; config.type must win so a drifting factory cannot silently
+    // steer downstream type-aware decisions.
+    stubDingtalkAdapter('feishu');
+    const incoming = await loadAndListen('dingtalkBot');
+
+    expect(incoming).toHaveLength(1);
+    expect(incoming[0]).toMatchObject({ adapter: 'dingtalkBot', sender: 'oc_self' });
+    expect(incoming[0]?.metadata).toMatchObject({ channelType: 'dingtalk' });
+  });
+
+  it('stamps the configured type even when the message has no self-reported type', async () => {
+    stubDingtalkAdapter('   ');
+    const incoming = await loadAndListen('dingtalkBot');
+
+    expect(incoming).toHaveLength(1);
+    expect(incoming[0]).toMatchObject({ adapter: 'dingtalkBot', sender: 'oc_self' });
+    expect(incoming[0]?.metadata).toMatchObject({ channelType: 'dingtalk' });
   });
 });
