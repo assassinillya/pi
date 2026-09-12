@@ -44,6 +44,12 @@ export type ChannelAdapter = {
 
 export type AdapterConfig = {
   type: string;
+  /**
+   * Human-readable label for this adapter instance (e.g. 「会议」/「保险」).
+   * Several adapters may share one `type` under different config keys; the
+   * label lets users tell them apart (shown in host session titles).
+   */
+  label?: string;
   [key: string]: unknown;
 };
 
@@ -58,6 +64,11 @@ export type FeishuAdapterConfig = AdapterConfig & {
   type: 'feishu';
   appId?: string;
   appSecret?: string;
+  /**
+   * Human-readable label for this bot instance, stamped into incoming
+   * `metadata.adapterLabel` and shown in host session titles (e.g. 「会议」).
+   */
+  label?: string;
   /**
    * Event transport. Defaults to websocket. Set "off" for outgoing-only use,
    * or "http" when the deployment already exposes an event callback endpoint.

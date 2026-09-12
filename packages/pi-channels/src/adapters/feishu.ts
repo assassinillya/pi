@@ -581,6 +581,8 @@ export function createFeishuAdapter(
         replyToMessageId: msg.replyToMessageId,
         messageIdForReply: msg.messageId,
         rawContentType: msg.rawContentType,
+        // Identify this bot instance when several feishu adapters coexist.
+        ...(optionalNonEmptyString(cfg.label) ? { adapterLabel: cfg.label } : {}),
       },
     });
   }
@@ -670,6 +672,8 @@ export function createFeishuAdapter(
         threadId: data.message.thread_id,
         rootId: data.message.root_id,
         senderId: data.sender.sender_id,
+        // Identify this bot instance when several feishu adapters coexist.
+        ...(optionalNonEmptyString(cfg.label) ? { adapterLabel: cfg.label } : {}),
       },
     });
   }

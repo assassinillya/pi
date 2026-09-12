@@ -836,10 +836,13 @@ function recipientFromIncoming(message: {
   metadata?: Record<string, unknown>;
 }): string | undefined {
   const metadata = message.metadata ?? {};
-  if (message.adapter === 'feishu') {
+  const channelType = typeof metadata.channelType === 'string' ? metadata.channelType : undefined;
+  // Type-aware first (several adapters may share one type under different
+  // names), with the adapter-name check kept for compatibility.
+  if (channelType === 'feishu' || message.adapter === 'feishu') {
     return trimToUndefined(typeof metadata.chatId === 'string' ? metadata.chatId : undefined);
   }
-  if (message.adapter === 'wecom') {
+  if (channelType === 'wecom' || message.adapter === 'wecom') {
     return (
       firstStringMetadata(metadata, ['chatId', 'groupId', 'conversationId', 'roomId']) ??
       trimToUndefined(message.sender.split(':')[0])
