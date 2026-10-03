@@ -352,6 +352,76 @@ describe('ChatBridge', () => {
     bridge.stop();
   });
 
+  it('sends one interim progress notice when a prompt outlives progressNoticeMs', async () => {
+    const pendingChild = createPendingChild();
+    mockSpawn.mockReturnValue(pendingChild);
+    const registry = {
+      getAdapter: vi.fn(() => ({})),
+      send: vi.fn((_message: { text: string }) => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge(
+      { enabled: true, progressNoticeMs: 20, progressNoticeText: '还在处理' },
+      '/workspace',
+      registry as never,
+    );
+    bridge.start();
+
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_chat',
+      text: 'slow',
+      metadata: { messageId: 'om_1' },
+    });
+
+    await vi.waitFor(() =>
+      expect(registry.send).toHaveBeenCalledWith({
+        adapter: 'feishu',
+        recipient: 'oc_chat',
+        text: '还在处理',
+        metadata: { messageId: 'om_1' },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(registry.send.mock.calls.filter(([m]) => m.text === '还在处理')).toHaveLength(1);
+    bridge.stop();
+  });
+
+  it('skips the progress notice for fast prompts and scheduled turns', async () => {
+    mockSpawn.mockImplementation(() => createChild('pong'));
+    const registry = {
+      getAdapter: vi.fn(() => ({})),
+      send: vi.fn((_message: { text: string }) => Promise.resolve({ ok: true })),
+    };
+    const fast = new ChatBridge(
+      { enabled: true, progressNoticeMs: 80, progressNoticeText: '还在处理' },
+      '/workspace',
+      registry as never,
+    );
+    fast.start();
+    await fast.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: 'quick' });
+    await vi.waitFor(() =>
+      expect(registry.send).toHaveBeenCalledWith(expect.objectContaining({ text: 'pong' })),
+    );
+
+    const pendingChild = createPendingChild();
+    mockSpawn.mockReturnValue(pendingChild);
+    const scheduled = new ChatBridge(
+      { enabled: true, progressNoticeMs: 10, progressNoticeText: '还在处理' },
+      '/workspace',
+      registry as never,
+    );
+    scheduled.start();
+    await scheduled.handleMessage({
+      adapter: 'feishu',
+      sender: 'chat_id:oc_chat',
+      text: 'daily',
+      metadata: { chatId: 'oc_chat#daily-review', scheduled: true },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(registry.send.mock.calls.some(([m]) => m.text === '还在处理')).toBe(false);
+    scheduled.stop();
+  });
+
   it('cleans queued image attachments when the bridge stops', async () => {
     const pendingChild = createPendingChild();
     mockSpawn.mockReturnValue(pendingChild);

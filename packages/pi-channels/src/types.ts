@@ -148,6 +148,14 @@ export type BridgeConfig = {
   persistSessions?: boolean;
   apiBase?: string;
   env?: Record<string, string>;
+  /**
+   * Send one interim reply when a prompt is still running after this many
+   * milliseconds, so a chat that only shows the receipt reaction learns the
+   * request is alive. 0 (default) disables it. Scheduled turns never get it.
+   */
+  progressNoticeMs?: number;
+  /** Text of the interim reply; defaults to a short Chinese "still working" line. */
+  progressNoticeText?: string;
 };
 
 export type ChannelRouteConfig = {

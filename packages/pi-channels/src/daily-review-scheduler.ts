@@ -78,10 +78,9 @@ export function dailyReviewPrompt(config: DailyReviewConfig, date: string): stri
   const timeZone = config.timeZone ?? DEFAULT_TIME_ZONE;
   return [
     `每日定时总结任务（${config.time ?? DEFAULT_TIME} 自动发起，非用户消息）：`,
-    '1. 调用 interpreter_daily_review，参数 date=' + date + '，timeZone=' + timeZone + '。',
-    '2. 如果该工具不可见（提示 tool not found 或搜索不到），先执行 mcp 工具连接服务器 interpreter-workflow（connect），再重试第 1 步；连接失败才视为工具失败。',
-    '3. 工具返回 data.userText 时，把 userText 原样作为最终回复，一字不改，不添加称呼、前言或落款。',
-    '4. 工具失败或返回 review 状态时，最终回复「今日总结暂不可用，明天会再试。」并停止，不编造内容。',
+    `1. 调用 interpreter_daily_review，参数 date=${date}，timeZone=${timeZone}。`,
+    '2. 工具返回 data.userText 时，把 userText 原样作为最终回复，一字不改，不添加称呼、前言或落款。',
+    '3. 工具失败或返回 review 状态时，最终回复「今日总结暂不可用，明天会再试。」并停止，不编造内容。',
   ].join('\n');
 }
 
@@ -228,8 +227,11 @@ export class DailyReviewScheduler {
             // "#daily-review" isolates the scheduled turns into their own
             // channel-session lineage instead of continuing the user's chat
             // context; delivery still goes to the chat via the sender id.
+            // "scheduled" keeps the bridge's interim progress notice out of
+            // a push the customer never asked for.
             metadata: {
               chatId: `${chatId}#daily-review`,
+              scheduled: true,
               ...(channelType ? { channelType } : {}),
             },
           },
