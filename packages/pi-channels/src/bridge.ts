@@ -73,6 +73,8 @@ const DEFAULTS: Required<BridgeConfig> = {
   apiBase: '',
   env: {},
   extensions: [],
+  progressNoticeMs: 0,
+  progressNoticeText: '还在处理，请稍候。',
 };
 
 let idCounter = 0;
@@ -367,6 +369,7 @@ export class ChatBridge {
       this.cwd,
       queued.message.attachments,
     );
+    const stopProgressNotice = this.startProgressNotice(queued.message);
     let result: BridgeRunResult;
     try {
       const run = runPrompt({
@@ -390,6 +393,7 @@ export class ChatBridge {
       );
       result = await run;
     } finally {
+      stopProgressNotice();
       await cleanupBridgeAttachments(queued.message.attachments);
     }
 
@@ -426,6 +430,31 @@ export class ChatBridge {
     this.activeCount--;
     if (session.queue.length > 0) void this.processNext(senderKey);
     this.drainWaiting();
+  }
+
+  /**
+   * Feishu has no typing indicator, so a turn that runs for minutes (a median
+   * 55 s turn, 3-12 min of preparation research) otherwise shows nothing but
+   * the receipt reaction. One interim reply after `progressNoticeMs` tells the
+   * customer the request is alive. Returns the canceller for the run's end.
+   */
+  private startProgressNotice(message: IncomingMessage): () => void {
+    const delay = this.config.progressNoticeMs;
+    if (!(delay > 0) || message.metadata?.scheduled === true) return () => undefined;
+    const text = this.config.progressNoticeText.trim();
+    if (!text) return () => undefined;
+    const timer = setTimeout(() => {
+      void this.registry
+        .send({
+          adapter: message.adapter,
+          recipient: message.sender,
+          text,
+          ...(message.metadata ? { metadata: message.metadata } : {}),
+        })
+        .catch(() => undefined);
+    }, delay);
+    timer.unref?.();
+    return () => clearTimeout(timer);
   }
 
   private drainWaiting(): void {

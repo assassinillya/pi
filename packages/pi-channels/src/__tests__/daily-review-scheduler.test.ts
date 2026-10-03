@@ -177,6 +177,9 @@ describe('DailyReviewScheduler', () => {
     expect(prompt).toContain('date=2026-10-01');
     expect(prompt).toContain('timeZone=Asia/Tokyo');
     expect(prompt).toContain('userText 原样');
+    // The workflow tools are direct tools from process start; the prompt must
+    // not steer the model into a manual MCP connect round trip.
+    expect(prompt).not.toMatch(/connect|mcp/i);
   });
 
   it('stamps the configured channel type when dispatching for a renamed adapter', async () => {
@@ -219,6 +222,9 @@ describe('DailyReviewScheduler', () => {
     await scheduler.tick();
 
     expect(bridge.dispatched.length).toBe(1);
-    expect(bridge.dispatched[0]?.metadata).toEqual({ chatId: 'oc_test#daily-review' });
+    expect(bridge.dispatched[0]?.metadata).toEqual({
+      chatId: 'oc_test#daily-review',
+      scheduled: true,
+    });
   });
 });

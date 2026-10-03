@@ -151,6 +151,14 @@ export type BridgeConfig = {
   env?: Record<string, string>;
   /** Extension sources (`-e`) the bridge child session may load. Empty/omitted keeps the child extension-free. */
   extensions?: string[];
+  /**
+   * Send one interim reply when a prompt is still running after this many
+   * milliseconds, so a chat that only shows the receipt reaction learns the
+   * request is alive. 0 (default) disables it. Scheduled turns never get it.
+   */
+  progressNoticeMs?: number;
+  /** Text of the interim reply; defaults to a short Chinese "still working" line. */
+  progressNoticeText?: string;
 };
 
 export type ChannelRouteConfig = {
