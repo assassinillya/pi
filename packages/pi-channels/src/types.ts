@@ -141,6 +141,13 @@ export type BridgeConfig = {
   timeoutMs?: number;
   maxQueuePerSender?: number;
   maxConcurrent?: number;
+  /**
+   * Cap on prompts running at once for one adapter (0 = no cap beyond
+   * maxConcurrent). 1 lets two bots run side by side while each bot's own
+   * turns stay serial, so one bot's business tools never write the same
+   * documents from two processes at once.
+   */
+  maxConcurrentPerAdapter?: number;
   model?: string | null;
   provider?: string | null;
   piBin?: string;

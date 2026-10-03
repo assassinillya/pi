@@ -352,6 +352,42 @@ describe('ChatBridge', () => {
     bridge.stop();
   });
 
+  it('runs two adapters side by side while keeping each adapter serial under maxConcurrentPerAdapter', async () => {
+    const children: ReturnType<typeof createPendingChild>[] = [];
+    mockSpawn.mockImplementation(() => {
+      const child = createPendingChild();
+      children.push(child);
+      return child;
+    });
+    const registry = {
+      getAdapter: vi.fn(() => ({})),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge(
+      { enabled: true, maxConcurrent: 2, maxConcurrentPerAdapter: 1 },
+      '/workspace',
+      registry as never,
+    );
+    bridge.start();
+
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_a', text: 'one' });
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_b', text: 'two' });
+    await bridge.handleMessage({ adapter: 'feishuInsurance', sender: 'oc_c', text: 'three' });
+
+    // One slot per adapter: feishu's second chat waits, the insurance bot runs.
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+    const prompts = mockSpawn.mock.calls.map((call) => (call[1] as string[]).at(-1));
+    expect(prompts).toEqual(['来自即时通讯的用户消息：\none', '来自即时通讯的用户消息：\nthree']);
+    expect(bridge.stats()).toMatchObject({ activePrompts: 2, queued: 1 });
+
+    // Finishing feishu's run frees its slot for the waiting feishu chat.
+    children[0]?.stdout.emit('data', Buffer.from('done'));
+    children[0]?.emit('close', 0);
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(3));
+    expect((mockSpawn.mock.calls[2]?.[1] as string[]).at(-1)).toBe('来自即时通讯的用户消息：\ntwo');
+    bridge.stop();
+  });
+
   it('sends one interim progress notice when a prompt outlives progressNoticeMs', async () => {
     const pendingChild = createPendingChild();
     mockSpawn.mockReturnValue(pendingChild);
