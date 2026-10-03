@@ -65,6 +65,7 @@ const DEFAULTS: Required<BridgeConfig> = {
   timeoutMs: 300_000,
   maxQueuePerSender: 5,
   maxConcurrent: 2,
+  maxConcurrentPerAdapter: 0,
   model: null as string | null,
   provider: null as string | null,
   piBin: '',
@@ -85,6 +86,7 @@ export class ChatBridge {
   private registry: ChannelRegistry;
   private running = false;
   private activeCount = 0;
+  private activeByAdapter = new Map<string, number>();
   private sessions = new Map<string, SessionState>();
   private resets = new Map<string, Promise<void>>();
   private channelSessionGenerations = new Map<string, number>();
@@ -107,6 +109,7 @@ export class ChatBridge {
     }
     this.sessions.clear();
     this.activeCount = 0;
+    this.activeByAdapter.clear();
   }
 
   isActive(): boolean {
@@ -351,12 +354,16 @@ export class ChatBridge {
     const session = this.sessions.get(senderKey);
     if (!session || session.processing || session.queue.length === 0) return;
     if (this.activeCount >= this.config.maxConcurrent) return;
+    const nextAdapter = session.queue[0]?.message.adapter;
+    if (nextAdapter !== undefined && this.adapterAtCapacity(nextAdapter)) return;
 
     const queued = session.queue.shift();
     if (!queued) return;
 
     session.processing = true;
     this.activeCount++;
+    const runAdapter = queued.message.adapter;
+    this.activeByAdapter.set(runAdapter, (this.activeByAdapter.get(runAdapter) ?? 0) + 1);
     const ac = new AbortController();
     session.abortController = ac;
     const adapter = this.registry.getAdapter(queued.message.adapter);
@@ -428,6 +435,9 @@ export class ChatBridge {
     session.abortController = undefined;
     session.processing = false;
     this.activeCount--;
+    const remaining = (this.activeByAdapter.get(runAdapter) ?? 1) - 1;
+    if (remaining > 0) this.activeByAdapter.set(runAdapter, remaining);
+    else this.activeByAdapter.delete(runAdapter);
     if (session.queue.length > 0) void this.processNext(senderKey);
     this.drainWaiting();
   }
@@ -457,9 +467,16 @@ export class ChatBridge {
     return () => clearTimeout(timer);
   }
 
+  private adapterAtCapacity(adapter: string): boolean {
+    const cap = this.config.maxConcurrentPerAdapter;
+    return cap > 0 && (this.activeByAdapter.get(adapter) ?? 0) >= cap;
+  }
+
   private drainWaiting(): void {
     if (this.activeCount >= this.config.maxConcurrent) return;
     for (const [senderKey, session] of this.sessions) {
+      const nextAdapter = session.queue[0]?.message.adapter;
+      if (nextAdapter !== undefined && this.adapterAtCapacity(nextAdapter)) continue;
       if (!session.processing && session.queue.length > 0) {
         void this.processNext(senderKey);
         if (this.activeCount >= this.config.maxConcurrent) return;
