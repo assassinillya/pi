@@ -75,20 +75,20 @@ function parseScheduledMinutes(time: string): number | undefined {
 }
 
 export function dailyReviewPrompt(config: DailyReviewConfig, date: string): string {
-  const timeZone = config.timeZone ?? DEFAULT_TIME_ZONE;
   return [
-    `每日定时总结任务（${config.time ?? DEFAULT_TIME} 自动发起，非用户消息）：`,
-    `1. 调用 interpreter_daily_review，参数 date=${date}，timeZone=${timeZone}。`,
-    '2. 工具返回 data.userText 时，把 userText 原样作为最终回复，一字不改，不添加称呼、前言或落款。',
-    '3. 工具失败或返回 review 状态时，最终回复「今日总结暂不可用，明天会再试。」并停止，不编造内容。',
+    `（${config.time ?? DEFAULT_TIME} 自动发起的晚间盘点，不是客户发来的消息。）`,
+    `请做今晚的盘点：用 work_read 读 ${date} 起今天、明天、后天三天的会议表和日历（日历里也有保险日程和客户自己的安排）。`,
+    '先一两句总结今天：做了哪些工作、哪单还没记结果或会后统计。',
+    '再提示明天和后天：每场的时间、活动、地点或线上；可能卡住的地方点一句（两场挨得太近、来不及赶场、地点没给、会前准备还没做）。',
+    '没有安排就直说没有。按平时给客户写话的规则，字越少越好；读取失败就如实说今晚的盘点没做成。',
   ].join('\n');
 }
 
 /**
  * Channel-host owned daily review push (customer R9): at the configured local
- * time, dispatch one synthetic bridge turn that renders today+tomorrow via the
- * workflow package's read-only daily-review tool and proactively delivers the
- * text to the bound chat. State persists to disk so a KeepAlive restart never
+ * time, dispatch one turn into the bound chat's main session asking the model
+ * to write tonight's review (today, tomorrow, the day after) from the work
+ * package's read tools, and proactively deliver its reply to that chat. State persists to disk so a KeepAlive restart never
  * double-sends and a same-day downtime still catches up late; runs missed past
  * midnight are skipped (yesterday's summary is stale, tomorrow's will come).
  */
@@ -224,13 +224,12 @@ export class DailyReviewScheduler {
             adapter,
             sender,
             text: dailyReviewPrompt(config, date),
-            // "#daily-review" isolates the scheduled turns into their own
-            // channel-session lineage instead of continuing the user's chat
-            // context; delivery still goes to the chat via the sender id.
-            // "scheduled" keeps the bridge's interim progress notice out of
-            // a push the customer never asked for.
+            // The review lands in the customer's main session for this chat
+            // (same chatId as her own messages), so she can follow up on it
+            // directly — 「明天那个会帮我准备一下」. "scheduled" keeps the
+            // bridge's interim progress notice out of a push she never asked for.
             metadata: {
-              chatId: `${chatId}#daily-review`,
+              chatId,
               scheduled: true,
               ...(channelType ? { channelType } : {}),
             },

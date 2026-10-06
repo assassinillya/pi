@@ -77,8 +77,8 @@ describe('DailyReviewScheduler', () => {
     await scheduler.tick();
     expect(bridge.dispatched.length).toBe(1);
     expect(bridge.dispatched[0]?.sender).toBe('chat_id:oc_test');
-    expect(bridge.dispatched[0]?.text).toContain('date=2026-09-08');
-    expect(bridge.dispatched[0]?.metadata?.chatId).toBe('oc_test#daily-review');
+    expect(bridge.dispatched[0]?.text).toContain('2026-09-08 起今天');
+    expect(bridge.dispatched[0]?.metadata?.chatId).toBe('oc_test');
 
     await scheduler.tick();
     // same-day duplicate must be suppressed
@@ -172,11 +172,12 @@ describe('DailyReviewScheduler', () => {
     expect(bridge.dispatched.length).toBe(0);
   });
 
-  it('renders the prompt with the configured time zone and date', () => {
-    const prompt = dailyReviewPrompt({ timeZone: 'Asia/Tokyo' }, '2026-10-01');
-    expect(prompt).toContain('date=2026-10-01');
-    expect(prompt).toContain('timeZone=Asia/Tokyo');
-    expect(prompt).toContain('userText 原样');
+  it('asks the model to write the review for today, tomorrow and the day after', () => {
+    const prompt = dailyReviewPrompt({ time: '20:30' }, '2026-10-01');
+    expect(prompt).toContain('2026-10-01');
+    expect(prompt).toContain('work_read');
+    expect(prompt).toMatch(/今天[\s\S]*明天[\s\S]*后天/);
+    expect(prompt).toContain('不是客户发来的消息');
     // The workflow tools are direct tools from process start; the prompt must
     // not steer the model into a manual MCP connect round trip.
     expect(prompt).not.toMatch(/connect|mcp/i);
@@ -203,7 +204,7 @@ describe('DailyReviewScheduler', () => {
     expect(bridge.dispatched.length).toBe(1);
     expect(bridge.dispatched[0]?.metadata).toMatchObject({
       channelType: 'feishu',
-      chatId: 'oc_insurance#daily-review',
+      chatId: 'oc_insurance',
     });
   });
 
@@ -223,7 +224,7 @@ describe('DailyReviewScheduler', () => {
 
     expect(bridge.dispatched.length).toBe(1);
     expect(bridge.dispatched[0]?.metadata).toEqual({
-      chatId: 'oc_test#daily-review',
+      chatId: 'oc_test',
       scheduled: true,
     });
   });
