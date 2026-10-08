@@ -166,6 +166,13 @@ export type BridgeConfig = {
   progressNoticeMs?: number;
   /** Text of the interim reply; defaults to a short Chinese "still working" line. */
   progressNoticeText?: string;
+  /**
+   * A message that arrives while the same chat's prompt is still running joins
+   * that run (Pi steering) instead of waiting for a second turn, so a customer
+   * who sends a screenshot and then a remark gets one answer that saw both.
+   * On by default; scheduled turns never take or receive injections.
+   */
+  injectWhileRunning?: boolean;
 };
 
 export type ChannelRouteConfig = {

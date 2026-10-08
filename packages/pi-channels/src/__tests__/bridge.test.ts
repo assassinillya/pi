@@ -5,7 +5,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -94,6 +97,30 @@ function writeExecutable(path: string): void {
   chmodSync(path, 0o755);
 }
 
+function createControlledChild() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: EventEmitter;
+    stderr: EventEmitter;
+    kill: ReturnType<typeof vi.fn>;
+    finish: (stdoutText: string, exitCode?: number) => void;
+  };
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = vi.fn(() => {
+    setTimeout(() => child.emit('close', null), 0);
+  });
+  child.finish = (stdoutText, exitCode = 0) => {
+    child.stdout.emit('data', Buffer.from(stdoutText));
+    child.emit('close', exitCode);
+  };
+  return child;
+}
+
+function inboxOf(call: unknown[] | undefined): string {
+  const options = call?.[2] as { env?: Record<string, string> } | undefined;
+  return options?.env?.PI_CHANNELS_INBOX ?? '';
+}
+
 function createTemporaryImage(): { directory: string; path: string } {
   const directory = mkdtempSync(join(tmpdir(), 'pi-channels-feishu-image-'));
   const path = join(directory, 'image');
@@ -160,6 +187,8 @@ describe('ChatBridge', () => {
         '--no-extensions',
         '--session',
         expect.stringMatching(/^\/workspace\/\.pi\/channel-sessions\/feishu-[0-9a-f]{24}\.jsonl$/),
+        '-e',
+        expect.stringContaining('bridge-inbox.js'),
         '来自即时通讯的用户消息：\nping',
       ],
       expect.objectContaining({ cwd: '/workspace' }),
@@ -200,6 +229,8 @@ describe('ChatBridge', () => {
         '--no-extensions',
         '--session',
         expect.stringMatching(/^\/workspace\/\.pi\/channel-sessions\/feishu-[0-9a-f]{24}\.jsonl$/),
+        '-e',
+        expect.stringContaining('bridge-inbox.js'),
         '@/tmp/feishu-image.png',
         '来自即时通讯的用户消息：\n请看图',
       ],
@@ -215,6 +246,7 @@ describe('ChatBridge', () => {
     };
     const bridge = new ChatBridge(
       {
+        injectWhileRunning: false,
         enabled: true,
         // Blank, flag-like and duplicate entries must not reach the child argv.
         extensions: [
@@ -268,6 +300,7 @@ describe('ChatBridge', () => {
     };
     const bridge = new ChatBridge(
       {
+        injectWhileRunning: false,
         enabled: true,
         extensions: [
           'npm:@example/pi-thing@1.2.3',
@@ -361,6 +394,8 @@ describe('ChatBridge', () => {
         '--no-extensions',
         '--session',
         expect.stringMatching(/^\/workspace\/\.pi\/channel-sessions\/feishu-[0-9a-f]{24}\.jsonl$/),
+        '-e',
+        expect.stringContaining('bridge-inbox.js'),
         `@${imagePath}`,
         '来自即时通讯的用户消息：\n',
       ],
@@ -380,7 +415,7 @@ describe('ChatBridge', () => {
       send: vi.fn(() => Promise.resolve({ ok: true })),
     };
     const bridge = new ChatBridge(
-      { enabled: true, maxConcurrent: 1, maxQueuePerSender: 1 },
+      { enabled: true, injectWhileRunning: false, maxConcurrent: 1, maxQueuePerSender: 1 },
       '/workspace',
       registry as never,
     );
@@ -517,7 +552,7 @@ describe('ChatBridge', () => {
       send: vi.fn(() => Promise.resolve({ ok: true })),
     };
     const bridge = new ChatBridge(
-      { enabled: true, maxConcurrent: 1 },
+      { enabled: true, injectWhileRunning: false, maxConcurrent: 1 },
       '/workspace',
       registry as never,
     );
@@ -690,6 +725,8 @@ describe('ChatBridge', () => {
         '--no-extensions',
         '--session',
         expect.stringMatching(/^\/workspace\/\.pi\/channel-sessions\/feishu-[0-9a-f]{24}\.jsonl$/),
+        '-e',
+        expect.stringContaining('bridge-inbox.js'),
         '-e',
         expect.stringContaining('bridge-provider.js'),
         '--provider',
@@ -1055,7 +1092,11 @@ describe('ChatBridge', () => {
       getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
       send: vi.fn(() => Promise.resolve({ ok: true })),
     };
-    const bridge = new ChatBridge({ enabled: true, maxConcurrent: 1 }, cwd, registry as never);
+    const bridge = new ChatBridge(
+      { injectWhileRunning: false, enabled: true, maxConcurrent: 1 },
+      cwd,
+      registry as never,
+    );
     bridge.start();
 
     await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: 'first' });
@@ -1109,7 +1150,7 @@ describe('ChatBridge', () => {
       send: vi.fn(() => Promise.resolve({ ok: true })),
     };
     const bridge = new ChatBridge(
-      { enabled: true, persistSessions: false, maxConcurrent: 1 },
+      { injectWhileRunning: false, enabled: true, persistSessions: false, maxConcurrent: 1 },
       cwd,
       registry as never,
     );
@@ -1389,6 +1430,161 @@ describe('ChatBridge', () => {
       sessionId: 'oc_chat',
       title: '飞书 / 项目群',
       adapter: 'feishu',
+    });
+  });
+  test('/new aborts the running prompt, drops queued messages, and cleans their attachments', async () => {
+    mockSpawn.mockReturnValue(createPendingChild());
+    const registry = {
+      getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+      send: vi.fn(() => Promise.resolve({ ok: true })),
+    };
+    const bridge = new ChatBridge(
+      { enabled: true, injectWhileRunning: false },
+      '/workspace',
+      registry as never,
+    );
+    bridge.start();
+
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '慢问题' });
+    await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+    const { directory, path } = createTemporaryImage();
+    await bridge.handleMessage({
+      adapter: 'feishu',
+      sender: 'oc_chat',
+      text: '排队消息',
+      attachments: [{ type: 'image', path }],
+    });
+    await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
+
+    expect(registry.send).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining('Session reset') }),
+    );
+    await vi.waitFor(() => expect(existsSync(directory)).toBe(false));
+    await vi.waitFor(() =>
+      expect(registry.send).toHaveBeenCalledWith(expect.objectContaining({ text: '(aborted)' })),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockSpawn).toHaveBeenCalledTimes(1);
+    bridge.stop();
+  });
+
+  describe('messages sent while the chat is still running', () => {
+    function setupInjection() {
+      const cwd = mkdtempSync(join(tmpdir(), 'pi-channels-inject-'));
+      temporaryDirectories.add(cwd);
+      const children: ReturnType<typeof createControlledChild>[] = [];
+      mockSpawn.mockImplementation(() => {
+        const child = createControlledChild();
+        children.push(child);
+        return child;
+      });
+      const registry = {
+        getAdapter: vi.fn(() => ({ sendTyping: vi.fn(() => Promise.resolve()) })),
+        send: vi.fn(() => Promise.resolve({ ok: true })),
+      };
+      const bridge = new ChatBridge({ enabled: true }, cwd, registry as never);
+      bridge.start();
+      return { cwd, children, registry, bridge };
+    }
+
+    async function injectedFile(inbox: string): Promise<string> {
+      let name = '';
+      await vi.waitFor(() => {
+        name = readdirSync(inbox).find((entry) => entry.endsWith('.json')) ?? '';
+        expect(name).not.toBe('');
+      });
+      return join(inbox, name);
+    }
+
+    it('joins the running prompt and settles with its single reply', async () => {
+      const { children, registry, bridge } = setupInjection();
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '先发截图' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      const inbox = inboxOf(mockSpawn.mock.calls[0]);
+      expect(inbox).toContain(join('.pi', 'channel-inbox'));
+
+      const { path: imagePath } = createTemporaryImage();
+      const settled = vi.fn();
+      await bridge.handleMessage(
+        {
+          adapter: 'feishu',
+          sender: 'oc_chat',
+          text: '下午也有',
+          attachments: [{ type: 'image', path: imagePath, mimeType: 'image/png' }],
+        },
+        { onSettled: settled },
+      );
+      const file = await injectedFile(inbox);
+      const entry = JSON.parse(readFileSync(file, 'utf8')) as {
+        text: string;
+        images: Array<{ path: string }>;
+      };
+      expect(entry.text).toContain('你处理上一条时又发来的');
+      expect(entry.text).toContain('下午也有');
+      expect(entry.images).toHaveLength(1);
+      expect(existsSync(entry.images[0]!.path)).toBe(true);
+
+      // The child's inbox extension saw it enter the conversation.
+      renameSync(file, file.replace(/\.json$/, '.delivered'));
+      children[0]!.finish('两条一起处理了');
+
+      await vi.waitFor(() =>
+        expect(settled).toHaveBeenCalledWith({ ok: true, reply: '两条一起处理了' }),
+      );
+      const replies = registry.send.mock.calls.filter(
+        ([sent]) => (sent as { text?: string }).text === '两条一起处理了',
+      );
+      expect(replies).toHaveLength(1);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      expect(existsSync(inbox)).toBe(false);
+      bridge.stop();
+    });
+
+    it('queues an injection the run never took as the next turn', async () => {
+      const { children, bridge } = setupInjection();
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '第一条' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '晚到的一条' });
+      await injectedFile(inboxOf(mockSpawn.mock.calls[0]));
+
+      children[0]!.finish('只回了第一条');
+
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+      const args = mockSpawn.mock.calls[1]?.[1] as string[];
+      expect(args.at(-1)).toBe('来自即时通讯的用户消息：\n晚到的一条');
+      children[1]!.finish('ok');
+      bridge.stop();
+    });
+
+    it('keeps scheduled turns out of injection on both sides', async () => {
+      const { children, bridge } = setupInjection();
+      await bridge.handleMessage({
+        adapter: 'feishu',
+        sender: 'oc_chat',
+        text: '晚间盘点',
+        metadata: { scheduled: true },
+      });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      expect(inboxOf(mockSpawn.mock.calls[0])).toBe('');
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '客户的消息' });
+      children[0]!.finish('盘点');
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(2));
+      expect((mockSpawn.mock.calls[1]?.[1] as string[]).at(-1)).toContain('客户的消息');
+      children[1]!.finish('ok');
+      bridge.stop();
+    });
+
+    it('/new drops injections the aborted run never took', async () => {
+      const { bridge } = setupInjection();
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '慢问题' });
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalledTimes(1));
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '追加' });
+      await injectedFile(inboxOf(mockSpawn.mock.calls[0]));
+      await bridge.handleMessage({ adapter: 'feishu', sender: 'oc_chat', text: '/new' });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(mockSpawn).toHaveBeenCalledTimes(1);
+      bridge.stop();
     });
   });
 });
