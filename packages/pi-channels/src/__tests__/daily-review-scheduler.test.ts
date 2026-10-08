@@ -178,6 +178,9 @@ describe('DailyReviewScheduler', () => {
     expect(prompt).toContain('work_read');
     expect(prompt).toMatch(/今天[\s\S]*明天[\s\S]*后天/);
     expect(prompt).toContain('不是客户发来的消息');
+    // Undated inquiries never show up in a date range; the review must surface them.
+    expect(prompt).toContain('undated');
+    expect(prompt).toContain('日期待定');
     // The workflow tools are direct tools from process start; the prompt must
     // not steer the model into a manual MCP connect round trip.
     expect(prompt).not.toMatch(/connect|mcp/i);
