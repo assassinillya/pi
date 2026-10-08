@@ -185,6 +185,37 @@ async function downloadFeishuImage(
   }
 }
 
+// The SDK merges messages a customer sends within about a second into one,
+// keeping the last message id while uniting their images, so an earlier
+// message's image 400s under that id (2026-10-07: one of two back-to-back
+// screenshots never reached the model). The chat's recent messages name the
+// message that actually carries each image key.
+async function listImageOwners(
+  client: lark.Client,
+  chatId: string,
+  createTime: number,
+): Promise<Map<string, string>> {
+  const seconds = Math.floor((createTime > 10_000_000_000 ? createTime / 1000 : createTime) || Date.now() / 1000);
+  const response = await client.im.v1.message.list({
+    params: {
+      container_id_type: 'chat',
+      container_id: chatId,
+      start_time: String(seconds - 300),
+      end_time: String(seconds + 5),
+      sort_type: 'ByCreateTimeDesc',
+      page_size: 50,
+    },
+  });
+  const owners = new Map<string, string>();
+  for (const item of response?.data?.items ?? []) {
+    const content = item.body?.content ?? '';
+    for (const match of content.matchAll(/"image_key"\s*:\s*"([^"]+)"/g)) {
+      if (item.message_id && !owners.has(match[1]!)) owners.set(match[1]!, item.message_id);
+    }
+  }
+  return owners;
+}
+
 // Images are downloaded one by one: a single failed image must never cost the
 // customer the whole message (R4). The caller keeps the text, forwards the
 // images that did download, and reports how many were lost.
@@ -192,6 +223,7 @@ async function downloadFeishuImageResources(
   client: lark.Client,
   messageId: string,
   resources: FeishuImageResource[] | undefined,
+  resolveOwner?: (fileKey: string) => Promise<string | undefined>,
 ): Promise<{
   attachments: IncomingAttachment[];
   failedCount: number;
@@ -204,11 +236,21 @@ async function downloadFeishuImageResources(
     try {
       attachments.push(await downloadFeishuImage(client, messageId, resource.fileKey));
     } catch (error) {
+      let cause = error;
+      const owner = await resolveOwner?.(resource.fileKey).catch(() => undefined);
+      if (owner && owner !== messageId) {
+        try {
+          attachments.push(await downloadFeishuImage(client, owner, resource.fileKey));
+          continue;
+        } catch (retryError) {
+          cause = retryError;
+        }
+      }
       // The per-file cause must reach the log: swallowing it made the
       // 2026-09-07 download failure undiagnosable after the fact.
       failures.push({
         fileKey: resource.fileKey,
-        error: error instanceof Error ? error.message : String(error),
+        error: cause instanceof Error ? cause.message : String(cause),
       });
     }
   }
@@ -546,10 +588,13 @@ export function createFeishuAdapter(
       (resource): resource is FeishuImageResource =>
         resource.type === 'image' && Boolean(resource.fileKey),
     );
+    let owners: Promise<Map<string, string>> | undefined;
     const { attachments, failedCount, failures } = await downloadFeishuImageResources(
       client,
       msg.messageId,
       imageResources,
+      async (fileKey) =>
+        (await (owners ??= listImageOwners(client, msg.chatId, msg.createTime))).get(fileKey),
     );
     if (failedCount > 0) {
       context.log?.(
