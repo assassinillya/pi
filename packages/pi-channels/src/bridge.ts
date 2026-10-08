@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
-import { copyFile, mkdir, open, rm } from 'node:fs/promises';
+import { copyFile, mkdir, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,10 +28,21 @@ type QueuedMessage = {
   onSettled?: (result: BridgeDispatchResult) => void;
 };
 
+/**
+ * The running prompt's inbox: messages written here while it runs are steered
+ * into it by the bridge-inbox extension, which renames each file it saw enter
+ * the conversation to `*.delivered`. Anything else is queued again after exit.
+ */
+type ActiveRun = {
+  inbox: string;
+  injected: Array<{ file: string; queued: QueuedMessage }>;
+};
+
 type SessionState = {
   queue: QueuedMessage[];
   processing: boolean;
   abortController: AbortController | undefined;
+  run?: ActiveRun | undefined;
 };
 
 const DEFAULTS: Required<BridgeConfig> = {
@@ -50,6 +61,7 @@ const DEFAULTS: Required<BridgeConfig> = {
   env: {},
   progressNoticeMs: 0,
   progressNoticeText: '还在处理，请稍候。',
+  injectWhileRunning: true,
 };
 
 let idCounter = 0;
@@ -143,6 +155,7 @@ export class ChatBridge {
     }
 
     const session = this.getSession(senderKey);
+    if (await this.injectIntoRun(session, message, settle)) return;
     if (session.queue.length >= this.config.maxQueuePerSender) {
       try {
         await this.registry.send({
@@ -169,6 +182,64 @@ export class ChatBridge {
     });
     await this.sendProcessingAck(message);
     void this.processNext(senderKey);
+  }
+
+  /**
+   * Hand a message to the chat's running prompt instead of queueing a second
+   * turn. Only when nothing else is waiting (queue order stays intact) and
+   * neither side is a scheduled turn. Returns false to fall back to the queue.
+   */
+  private async injectIntoRun(
+    session: SessionState,
+    message: IncomingMessage,
+    settle: (result: BridgeDispatchResult) => void,
+  ): Promise<boolean> {
+    const run = session.run;
+    if (!run || session.queue.length > 0 || message.metadata?.scheduled === true) return false;
+    const attachments = await persistBridgeImageAttachments(this.cwd, message.attachments);
+    if (session.run !== run) return false;
+    const queued: QueuedMessage = {
+      id: `msg-${Date.now()}-${++idCounter}`,
+      message: attachments ? { ...message, attachments } : message,
+      onSettled: settle,
+    };
+    const file = `${String(run.injected.length + 1).padStart(4, '0')}-${queued.id}`;
+    // Recorded before the write: if the run ends first, the message is
+    // simply queued again because no `.delivered` marker appears.
+    run.injected.push({ file, queued });
+    try {
+      if (session.run !== run) throw new Error('run finished');
+      await mkdir(run.inbox, { recursive: true });
+      const entry = {
+        text: formatInjectedPrompt(message.text),
+        images: (attachments ?? [])
+          .filter((attachment) => attachment.type === 'image')
+          .map((attachment) => ({ path: attachment.path, mimeType: attachment.mimeType })),
+      };
+      await writeFile(join(run.inbox, `${file}.tmp`), JSON.stringify(entry));
+      await rename(join(run.inbox, `${file}.tmp`), join(run.inbox, `${file}.json`));
+    } catch {
+      // The run will not see it; the post-run sweep queues it as a normal turn.
+    }
+    if (attachments !== message.attachments) await cleanupBridgeAttachments(message.attachments);
+    await this.sendProcessingAck(message);
+    return true;
+  }
+
+  /** Split a finished run's injections into those it consumed and those to queue again. */
+  private async sweepRun(run: ActiveRun | undefined): Promise<{
+    delivered: QueuedMessage[];
+    undelivered: QueuedMessage[];
+  }> {
+    if (!run || run.injected.length === 0) return { delivered: [], undelivered: [] };
+    const names = new Set(await readdir(run.inbox).catch(() => [] as string[]));
+    const delivered: QueuedMessage[] = [];
+    const undelivered: QueuedMessage[] = [];
+    for (const { file, queued } of run.injected) {
+      (names.has(`${file}.delivered`) ? delivered : undelivered).push(queued);
+    }
+    await rm(run.inbox, { recursive: true, force: true }).catch(() => undefined);
+    return { delivered, undelivered };
   }
 
   private async sendProcessingAck(message: IncomingMessage): Promise<void> {
@@ -230,6 +301,8 @@ export class ChatBridge {
       await this.resetChannelSession(message);
       const session = this.sessions.get(senderKey);
       session?.abortController?.abort();
+      // Injections the aborted run never took belong to the old context too.
+      session?.run?.injected.splice(0);
       if (session) {
         const dropped = session.queue.splice(0);
         await Promise.all(
@@ -347,6 +420,11 @@ export class ChatBridge {
       queued.message.attachments,
     );
     const stopProgressNotice = this.startProgressNotice(queued.message);
+    const run: ActiveRun | undefined =
+      this.config.injectWhileRunning && sessionId && queued.message.metadata?.scheduled !== true
+        ? { inbox: join(this.cwd, '.pi', 'channel-inbox', randomUUID()), injected: [] }
+        : undefined;
+    session.run = run;
     let result: BridgeRunResult;
     try {
       result = await runPrompt({
@@ -356,6 +434,7 @@ export class ChatBridge {
         ...(sessionId
           ? { sessionFile: this.channelSessionFilePath(queued.message, sessionId) }
           : {}),
+        ...(run ? { inbox: run.inbox } : {}),
         timeoutMs: this.config.timeoutMs,
         model: bridgeModel,
         provider: bridgeProvider,
@@ -366,8 +445,12 @@ export class ChatBridge {
       });
     } finally {
       stopProgressNotice();
+      session.run = undefined;
       await cleanupBridgeAttachments(queued.message.attachments);
     }
+    const { delivered, undelivered } = await this.sweepRun(run);
+    // Messages the run never took go first, ahead of anything queued after them.
+    session.queue.unshift(...undelivered);
 
     const reply = result.ok
       ? result.response
@@ -388,13 +471,17 @@ export class ChatBridge {
         text: reply,
         ...(queued.message.metadata ? { metadata: queued.message.metadata } : {}),
       });
-      queued.onSettled?.({ ok: result.ok, reply, ...(result.ok ? {} : { error: result.error }) });
+      for (const settled of [queued, ...delivered]) {
+        settled.onSettled?.({ ok: result.ok, reply, ...(result.ok ? {} : { error: result.error }) });
+      }
     } catch (error) {
-      queued.onSettled?.({
-        ok: false,
-        reply,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      for (const settled of [queued, ...delivered]) {
+        settled.onSettled?.({
+          ok: false,
+          reply,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
 
     session.abortController = undefined;
@@ -664,6 +751,7 @@ function runPrompt(options: {
   extensionPaths?: string[];
   env?: Record<string, string>;
   signal?: AbortSignal;
+  inbox?: string;
 }): Promise<BridgeRunResult> {
   return new Promise((resolve) => {
     const args = ['-p', '--offline', '--no-extensions'];
@@ -675,6 +763,7 @@ function runPrompt(options: {
     for (const extensionPath of options.extensionPaths ?? []) {
       args.push('-e', extensionPath);
     }
+    if (options.inbox) args.push('-e', resolveBridgeInboxExtensionPath());
     const model = options.model ?? resolveDefaultBridgeModel();
     const provider = options.provider ?? resolveDefaultBridgeProvider(model);
     if (shouldAttachBridgeProvider(provider)) {
@@ -721,7 +810,11 @@ function runPrompt(options: {
       child = spawn(command, commandArgs, {
         cwd: options.cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, ...(options.env ?? {}) },
+        env: {
+          ...process.env,
+          ...(options.env ?? {}),
+          ...(options.inbox ? { PI_CHANNELS_INBOX: options.inbox } : {}),
+        },
         timeout: options.timeoutMs,
       });
     } catch (error) {
@@ -816,6 +909,10 @@ function formatBridgePrompt(prompt: string): string {
   return `来自即时通讯的用户消息：\n${prompt}`;
 }
 
+function formatInjectedPrompt(prompt: string): string {
+  return `来自即时通讯的用户消息（你处理上一条时又发来的，一并处理、合成一条回复）：\n${prompt}`;
+}
+
 async function cleanupBridgeAttachments(
   attachments: IncomingAttachment[] | undefined,
 ): Promise<void> {
@@ -872,6 +969,10 @@ function resolveDefaultBridgeProvider(model: string | null): string | null {
 
 function shouldAttachBridgeProvider(provider: string | null): boolean {
   return provider === 'anthropic-compatible';
+}
+
+function resolveBridgeInboxExtensionPath(): string {
+  return join(dirname(fileURLToPath(import.meta.url)), 'bridge-inbox.js');
 }
 
 function resolveBridgeProviderExtensionPath(): string {
