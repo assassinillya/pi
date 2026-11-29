@@ -49,7 +49,12 @@ export default function bridgeInbox(pi: ExtensionAPI): void {
           data: readFileSync(image.path).toString('base64'),
           mimeType: image.mimeType ?? 'image/png',
         }));
-        pi.sendUserMessage([{ type: 'text', text: entry.text }, ...images], { deliverAs: 'steer' });
+        // Like Pi's own attachments, each image carries its local path, so the
+        // model can hand that screenshot to a tool. Without it the model only
+        // knew the first message's path and attached that screenshot instead.
+        const markers = (entry.images ?? []).map((image) => `<file name="${image.path}"></file>`);
+        const text = [...markers, entry.text].join('\n');
+        pi.sendUserMessage([{ type: 'text', text }, ...images], { deliverAs: 'steer' });
         waiting.set(queuedPath, entry.text);
       } catch {
         try {

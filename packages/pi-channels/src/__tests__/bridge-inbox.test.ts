@@ -46,7 +46,9 @@ describe('bridge inbox extension', () => {
     vi.advanceTimersByTime(300);
     expect(sendUserMessage).toHaveBeenCalledWith(
       [
-        { type: 'text', text: '追加：下午也有' },
+        // The local path rides with the image, as in Pi's own attachments, so
+        // the model attaches this screenshot rather than an earlier one.
+        { type: 'text', text: `<file name="${image}"></file>\n追加：下午也有` },
         { type: 'image', data: Buffer.from('png').toString('base64'), mimeType: 'image/png' },
       ],
       { deliverAs: 'steer' },
