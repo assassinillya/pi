@@ -805,7 +805,9 @@ function runPrompt(options: {
     } else {
       args.push('--no-session');
     }
-    if (options.inbox) args.push('-e', resolveBridgeInboxExtensionPath());
+    // Earlier runs' screenshots stay out of each request (see bridge-image-history).
+    args.push('-e', resolveBridgeExtensionFile('bridge-image-history.js'));
+    if (options.inbox) args.push('-e', resolveBridgeExtensionFile('bridge-inbox.js'));
     const model = options.model ?? resolveDefaultBridgeModel();
     const provider = options.provider ?? resolveDefaultBridgeProvider(model);
     if (shouldAttachBridgeProvider(provider)) {
@@ -1037,8 +1039,9 @@ function shouldAttachBridgeProvider(provider: string | null): boolean {
   return provider === 'anthropic-compatible';
 }
 
-function resolveBridgeInboxExtensionPath(): string {
-  return join(dirname(fileURLToPath(import.meta.url)), 'bridge-inbox.js');
+/** An extension this package loads into bridge children, next to the compiled bridge. */
+function resolveBridgeExtensionFile(file: string): string {
+  return join(dirname(fileURLToPath(import.meta.url)), file);
 }
 
 function resolveBridgeProviderExtensionPath(): string {
