@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mockChatGet = vi.fn();
 const mockRequest = vi.fn();
 const mockMessageResourceGet = vi.fn();
+const mockMessageList = vi.fn();
 const mockDownloadResource = vi.fn();
 const mockChannelOn = vi.fn();
 const mockChannelConnect = vi.fn();
@@ -32,7 +33,7 @@ vi.mock('@larksuiteoapi/node-sdk', async (importOriginal) => ({
   Client: class MockClient {
     im = {
       chat: { get: mockChatGet },
-      v1: { messageResource: { get: mockMessageResourceGet } },
+      v1: { messageResource: { get: mockMessageResourceGet }, message: { list: mockMessageList } },
     };
     request = mockRequest;
   },
@@ -107,6 +108,7 @@ describe('Feishu adapter', () => {
       headers: { 'content-type': 'image/png' },
     });
     mockDownloadResource.mockReset();
+    mockMessageList.mockReset();
     mockRequest.mockReset();
   });
 
@@ -145,6 +147,71 @@ describe('Feishu adapter', () => {
       params: { type: 'image' },
     });
     expect(mockDownloadResource).not.toHaveBeenCalled();
+    await adapter.stop?.();
+  });
+
+  it('downloads every image of a burst the SDK merged under the last message id', async () => {
+    // Two screenshots sent back to back reach the handler as one message that
+    // keeps only the second message id; the first image 400s under it
+    // (2026-10-07: one of two screenshots never reached the model).
+    const onMessage = vi.fn(trackAttachments);
+    const adapter = createFeishuAdapter({
+      type: 'feishu',
+      appId: 'cli_xxx',
+      appSecret: 'secret',
+      eventMode: 'websocket',
+    });
+    mockMessageResourceGet.mockImplementation(
+      ({ path }: { path: { message_id: string; file_key: string } }) => {
+        const owner = path.file_key === 'img_v3_first' ? 'om_first' : 'om_second';
+        if (path.message_id !== owner) {
+          return Promise.reject(new Error('Request failed with status code 400'));
+        }
+        return Promise.resolve({
+          getReadableStream: () => Readable.from([Buffer.from('fake-png')]),
+          headers: { 'content-type': 'image/png' },
+        });
+      },
+    );
+    mockMessageList.mockResolvedValue({
+      code: 0,
+      data: {
+        items: [
+          {
+            message_id: 'om_first',
+            msg_type: 'image',
+            body: { content: JSON.stringify({ image_key: 'img_v3_first' }) },
+          },
+          {
+            message_id: 'om_second',
+            msg_type: 'image',
+            body: { content: JSON.stringify({ image_key: 'img_v3_second' }) },
+          },
+        ],
+      },
+    });
+
+    await adapter.start?.(onMessage);
+    await channelHandlers.get('message')?.({
+      ...imageNormalizedMessage,
+      messageId: 'om_second',
+      content: '![image](img_v3_first)\n\n![image](img_v3_second)',
+      resources: [
+        { type: 'image', fileKey: 'img_v3_first' },
+        { type: 'image', fileKey: 'img_v3_second' },
+      ],
+      createTime: 1791380188000,
+    });
+
+    await vi.waitFor(() => expect(onMessage).toHaveBeenCalledTimes(1));
+    const emitted = onMessage.mock.calls[0]?.[0] as { text?: string; attachments?: unknown[] };
+    expect(emitted.attachments).toHaveLength(2);
+    expect(emitted.text ?? '').not.toContain('could not be downloaded');
+    expect(mockMessageResourceGet).toHaveBeenCalledWith({
+      path: { message_id: 'om_first', file_key: 'img_v3_first' },
+      params: { type: 'image' },
+    });
+    expect(mockMessageList).toHaveBeenCalledTimes(1);
     await adapter.stop?.();
   });
 

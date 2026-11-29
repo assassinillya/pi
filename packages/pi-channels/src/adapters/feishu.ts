@@ -132,6 +132,37 @@ function headerString(headers: unknown, name: string): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
+// The chat's recent messages name the message that actually carries each
+// image key (see the merged-burst retry in downloadIncomingImages).
+async function listImageOwners(
+  client: lark.Client,
+  chatId: string,
+  createTime: number,
+): Promise<Map<string, string>> {
+  const seconds = Math.floor(
+    (createTime > 10_000_000_000 ? createTime / 1000 : createTime) || Date.now() / 1000,
+  );
+  const response = await client.im.v1.message.list({
+    params: {
+      container_id_type: 'chat',
+      container_id: chatId,
+      start_time: String(seconds - 300),
+      end_time: String(seconds + 5),
+      sort_type: 'ByCreateTimeDesc',
+      page_size: 50,
+    },
+  });
+  const owners = new Map<string, string>();
+  for (const item of response?.data?.items ?? []) {
+    const content = item.body?.content ?? '';
+    for (const match of content.matchAll(/"image_key"\s*:\s*"([^"]+)"/g)) {
+      const key = match[1];
+      if (key && item.message_id && !owners.has(key)) owners.set(key, item.message_id);
+    }
+  }
+  return owners;
+}
+
 async function downloadFeishuImage(
   client: lark.Client,
   messageId: string,
@@ -503,14 +534,33 @@ export function createFeishuAdapter(
     messageId: string,
     text: string,
     resources: lark.ResourceDescriptor[],
+    burst?: { chatId: string; createTime: number },
   ): Promise<{ text: string; attachments: IncomingAttachment[] }> {
     const attachments: IncomingAttachment[] = [];
     let failed = false;
+    let owners: Promise<Map<string, string>> | undefined;
     for (const resource of resources) {
       if (resource.type !== 'image' || !resource.fileKey) continue;
       try {
         attachments.push(await downloadFeishuImage(client, messageId, resource.fileKey));
       } catch {
+        // The SDK merges messages sent within about a second into one that keeps
+        // only the last message id, so an earlier message's image 400s under it.
+        // Retry under the message that actually carries the image key.
+        if (burst) {
+          owners ??= listImageOwners(client, burst.chatId, burst.createTime).catch(
+            () => new Map<string, string>(),
+          );
+          const owner = (await owners).get(resource.fileKey);
+          if (owner && owner !== messageId) {
+            try {
+              attachments.push(await downloadFeishuImage(client, owner, resource.fileKey));
+              continue;
+            } catch {
+              // Falls through to the failure below.
+            }
+          }
+        }
         failed = true;
         context.log?.('feishu-image-download-failed', { messageId }, 'ERROR');
       }
@@ -559,6 +609,7 @@ export function createFeishuAdapter(
       msg.messageId,
       incomingText,
       msg.resources,
+      { chatId: msg.chatId, createTime: msg.createTime },
     );
     if (!text && attachments.length === 0) return;
     void addAckReaction(msg.messageId);
@@ -652,6 +703,7 @@ export function createFeishuAdapter(
       data.message.message_id,
       normalizeFeishuIncomingText(rawText, data.message.mentions, cfg, mentionedBot),
       post?.resources ?? (imageKey ? [{ type: 'image', fileKey: imageKey }] : []),
+      { chatId: data.message.chat_id, createTime: Number(data.message.create_time ?? 0) },
     );
     if (!text && attachments.length === 0) return;
 
