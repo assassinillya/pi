@@ -1544,7 +1544,7 @@ describe('ChatBridge', () => {
         expect(settled).toHaveBeenCalledWith({ ok: true, reply: '两条一起处理了' }),
       );
       const replies = registry.send.mock.calls.filter(
-        ([sent]) => (sent as { text?: string }).text === '两条一起处理了',
+        (call: unknown[]) => (call[0] as { text?: string }).text === '两条一起处理了',
       );
       expect(replies).toHaveLength(1);
       await new Promise((resolve) => setTimeout(resolve, 20));

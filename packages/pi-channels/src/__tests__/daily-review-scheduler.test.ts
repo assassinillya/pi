@@ -186,6 +186,16 @@ describe('DailyReviewScheduler', () => {
     expect(prompt).not.toMatch(/connect|mcp/i);
   });
 
+  it('counts meetings without a result every night and lists them all on Sundays', () => {
+    const saturday = dailyReviewPrompt({}, '2026-12-26');
+    expect(saturday).toContain('unrecorded.total');
+    expect(saturday).not.toContain('unrecorded: true');
+    const sunday = dailyReviewPrompt({}, '2026-12-27');
+    expect(sunday).toContain('unrecorded: true');
+    expect(sunday).toContain('一条消息回完');
+    expect(sunday).not.toMatch(/connect|mcp/i);
+  });
+
   it('stamps the configured channel type when dispatching for a renamed adapter', async () => {
     const cwd = tempCwd();
     const bridge = fakeBridge([{ ok: true }]);

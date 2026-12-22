@@ -75,12 +75,19 @@ function parseScheduledMinutes(time: string): number | undefined {
 }
 
 export function dailyReviewPrompt(config: DailyReviewConfig, date: string): string {
+  // Past meetings nobody closed pile up unseen (29 of 32 by 2026-12-22): a count
+  // every night, the whole list on Sundays, when one reply can settle it.
+  const sunday = new Date(`${date}T00:00:00Z`).getUTCDay() === 0;
+  const unrecorded = sunday
+    ? '今天是周日，再用 work_read（unrecorded: true）列出以前所有还没记结果的会议，每行写日期、活动、客户，没有费用的标「费用未记」，请她一条消息回完：哪些做完了、哪些没谈成、费用多少。一场都没有就不提。'
+    : 'work_read 结果里的 unrecorded.total 是以前开完还没记结果的会议数；大于 0 就最后提一句「还有 N 场以前的会没记结果」，不用列出来。';
   return [
     `（${config.time ?? DEFAULT_TIME} 自动发起的晚间盘点，不是客户发来的消息。）`,
     `请做今晚的盘点：用 work_read 读 ${date} 起今天、明天、后天三天的会议表和日历（日历里也有保险日程和客户自己的安排）。`,
     '先一两句总结今天：做了哪些工作、哪单还没记结果或会后统计。',
     '再提示明天和后天：每场的时间、活动、地点或线上；可能卡住的地方点一句（两场挨得太近、来不及赶场、地点没给、会前准备还没做）。',
     'work_read 结果里的 undated 是还没定日期的单子；有的话最后提一句「还有 N 单日期待定」，列出客户或活动名。',
+    unrecorded,
     '没有安排就直说没有。按平时给客户写话的规则，字越少越好；读取失败就如实说今晚的盘点没做成。',
   ].join('\n');
 }
